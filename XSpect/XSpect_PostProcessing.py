@@ -207,6 +207,245 @@ class post_analysis(analysis_functions):
     def __init__(self):
         pass
 
+    def _energy_window_indices(self, energy, energy_window):
+        """Pixel index bounds for an [low, high] eV window, in increasing-index order."""
+        if energy_window is None:
+            return 0, len(energy)
+        lo = np.argmin(np.abs(energy - energy_window[0]))
+        hi = np.argmin(np.abs(energy - energy_window[1]))
+        return min(lo, hi), max(lo, hi) + 1
+
+    def noise_floor(self, experiment, roi, t0=0.0, energy_window=None, method='pre_t0',
+                    n_resample=20, seed=0, combined=None):
+        """
+        Estimate the noise floor on the area-normalized pump-probe difference.
+
+        Three methods, which answer slightly different questions:
+
+        'pre_t0'
+            RMS of the difference spectrum over the time bins before t0. Those bins
+            contain no pump-probe signal by construction, so whatever is there is
+            noise - including every systematic that survives normalization. Needs
+            enough pre-t0 bins to average over, and a t0 that is not optimistic.
+        'split_half'
+            Split the shot batches into two halves of matched shot count, normalize
+            each half's laser-off spectrum, and difference them. This is a true
+            zero-signal measurement that uses the whole delay range rather than just
+            the pre-t0 bins, and it picks up batch-to-batch drift. Each half holds
+            about half the shots, so its own noise is sqrt(2) larger than the full
+            dataset and the difference of two halves is 2x larger - hence the factor
+            of 2. Repeated `n_resample` times; the median is reported.
+        'analytic'
+            The propagated `_summed_difference_normalized_std`, averaged over the
+            bins. Statistics only: it knows nothing about drift, and it is the number
+            to compare the two empirical estimates against.
+
+        Parameters
+        ----------
+        experiment : BatchAnalysis
+            A completed analysis carrying `time_bins`, `analyzed_runs` and the
+            combined `<roi>_summed_*` keys.
+        roi : str
+            ROI prefix, e.g. 'epix_ROI_1'.
+        t0 : float, optional
+            Time zero in ps. Bins strictly below this are treated as signal-free.
+        energy_window : list of float, optional
+            [low, high] in eV to restrict the scalar estimate to. Defaults to the
+            full ROI.
+        method : {'pre_t0', 'split_half', 'analytic'}
+        n_resample : int, optional
+            Split-half repeats (default 20).
+        seed : int, optional
+            Seed for the split-half draws, so the number is reproducible.
+        combined : dict, optional
+            Output of XESAnalysis.combine_runs(..., store=False) to use instead of
+            the attributes on `experiment`. Used by snr_vs_scans.
+
+        Returns
+        -------
+        dict
+            `noise` (scalar RMS over the energy window), `per_energy` (noise vs
+            energy, where the method provides it), `energy` and `method`.
+        """
+        energy = getattr(experiment.analyzed_runs[0], roi + '_energy')
+        time_bins = np.asarray(experiment.time_bins)
+        lo, hi = self._energy_window_indices(energy, energy_window)
+
+        def fetch(key):
+            if combined is not None:
+                return combined.get(roi + key)
+            return getattr(experiment, roi + key, None)
+
+        if method == 'pre_t0':
+            difference = fetch('_summed_difference_normalized')
+            pre = time_bins < t0
+            if np.sum(pre) < 2:
+                raise ValueError('Only %d time bin(s) below t0=%g ps; the pre-t0 noise floor '
+                                 'needs at least 2. Widen mintime or raise t0.' % (np.sum(pre), t0))
+            per_energy = np.sqrt(np.nanmean(difference[pre, :]**2, axis = 0))
+            noise = float(np.sqrt(np.nanmean(difference[pre, lo:hi]**2)))
+
+        elif method == 'split_half':
+            from XSpect.XSpect_Analysis import XESAnalysis
+            analysis = XESAnalysis()
+            runs = list(experiment.analyzed_runs)
+            if len(runs) < 2:
+                raise ValueError('split_half needs at least 2 shot batches, got %d.' % len(runs))
+            rng = np.random.default_rng(seed)
+            estimates = []
+            per_energy_draws = []
+            for _ in range(n_resample):
+                order = rng.permutation(len(runs))
+                half = len(runs) // 2
+                group_a = [runs[i] for i in order[:half]]
+                group_b = [runs[i] for i in order[half:2 * half]]
+                a = analysis.combine_runs(experiment, runs=group_a, store=False)
+                b = analysis.combine_runs(experiment, runs=group_b, store=False)
+                key = roi + '_summed_laser_off_normalized'
+                pseudo = a[key] - b[key]
+                # Each half carries ~N/2 shots, so var(pseudo) = 4*var(full).
+                per_energy_draws.append(np.sqrt(np.nanmean(pseudo**2, axis = 0)) / 2.0)
+                estimates.append(np.sqrt(np.nanmean(pseudo[:, lo:hi]**2)) / 2.0)
+            per_energy = np.nanmedian(np.vstack(per_energy_draws), axis = 0)
+            noise = float(np.nanmedian(estimates))
+
+        elif method == 'analytic':
+            std = fetch('_summed_difference_normalized_std')
+            per_energy = np.sqrt(np.nanmean(std**2, axis = 0))
+            noise = float(np.sqrt(np.nanmean(std[:, lo:hi]**2)))
+
+        else:
+            raise ValueError("method must be 'pre_t0', 'split_half' or 'analytic'")
+
+        return {'noise': noise, 'per_energy': per_energy, 'energy': energy, 'method': method}
+
+    def snr_window(self, experiment, roi, energy_window, t0=0.0, noise=None, combined=None):
+        """
+        Signal-to-noise of the kinetic trace integrated over an emission-line window.
+
+        The trace is the difference spectrum summed over the window, matching how the
+        kinetic traces are built for plotting. Signal is the mean of the trace after
+        t0, noise is the scatter of the trace before t0 unless `noise` is supplied.
+
+        Note that the window-summed *analytic* error is not a reliable denominator
+        here: the per-pixel errors inside an emission line are correlated, so adding
+        them in quadrature across the window understates the real scatter. The
+        empirical pre-t0 (or split-half) noise on the same integral is the number to
+        quote.
+
+        Parameters
+        ----------
+        experiment : BatchAnalysis
+            A completed analysis.
+        roi : str
+            ROI prefix, e.g. 'epix_ROI_1'.
+        energy_window : list of float
+            [low, high] in eV to integrate over.
+        t0 : float, optional
+            Time zero in ps.
+        noise : float, optional
+            Noise on the integrated trace, e.g. from a split-half estimate. Defaults
+            to the pre-t0 scatter of the trace.
+        combined : dict, optional
+            Output of combine_runs(..., store=False) to use instead of the attributes
+            on `experiment`.
+
+        Returns
+        -------
+        dict
+            `signal` (mean post-t0 amplitude), `signal_max` (largest |amplitude|),
+            `noise`, `snr`, `snr_max` and the `trace` itself.
+        """
+        energy = getattr(experiment.analyzed_runs[0], roi + '_energy')
+        time_bins = np.asarray(experiment.time_bins)
+        lo, hi = self._energy_window_indices(energy, energy_window)
+
+        if combined is not None:
+            difference = combined[roi + '_summed_difference_normalized']
+        else:
+            difference = getattr(experiment, roi + '_summed_difference_normalized')
+
+        trace = np.nansum(difference[:, lo:hi], axis = 1)
+        post = time_bins >= t0
+        pre = time_bins < t0
+
+        signal = float(np.nanmean(trace[post]))
+        signal_max = float(trace[post][np.nanargmax(np.abs(trace[post]))])
+
+        if noise is None:
+            if np.sum(pre) < 2:
+                raise ValueError('Only %d time bin(s) below t0=%g ps; need at least 2 to measure '
+                                 'the pre-t0 noise, or pass noise= explicitly.' % (np.sum(pre), t0))
+            noise = float(np.nanstd(trace[pre]))
+
+        return {'signal': signal, 'signal_max': signal_max, 'noise': noise,
+                'snr': abs(signal) / noise if noise > 0 else np.nan,
+                'snr_max': abs(signal_max) / noise if noise > 0 else np.nan,
+                'trace': trace}
+
+    def snr_vs_scans(self, experiment, roi, energy_window, t0=0.0, group_by='batch',
+                     average_laser_off=False):
+        """
+        Noise floor and SNR as a function of how much data is included.
+
+        Combines progressively more shot batches (or runs) and measures the pre-t0
+        noise floor and the window SNR at each step. Compare against the returned
+        1/sqrt(N) curve: while the noise tracks it, more scans still buy signal to
+        noise; once it flattens, a systematic floor has been reached and more scans
+        will not help.
+
+        Parameters
+        ----------
+        experiment : BatchAnalysis
+            A completed analysis.
+        roi : str
+            ROI prefix, e.g. 'epix_ROI_1'.
+        energy_window : list of float
+            [low, high] in eV for the SNR integral.
+        t0 : float, optional
+            Time zero in ps.
+        group_by : {'batch', 'run'}, optional
+            Add one shot batch at a time, or one whole run at a time.
+        average_laser_off : bool, optional
+            Passed through to combine_runs.
+
+        Returns
+        -------
+        dict of arrays
+            `shots`, `n_batches`, `runs`, `noise`, `noise_analytic`, `signal`, `snr`
+            and `noise_sqrtn` (the 1/sqrt(shots) curve anchored on the first point).
+        """
+        from XSpect.XSpect_Analysis import XESAnalysis
+        analysis = XESAnalysis()
+        steps = analysis.combine_runs_cumulative(experiment, group_by=group_by,
+                                                 average_laser_off=average_laser_off)
+
+        shots, n_batches, runs, noise, noise_analytic, signal, snr = [], [], [], [], [], [], []
+        for step in steps:
+            floor = self.noise_floor(experiment, roi, t0=t0, energy_window=energy_window,
+                                     method='pre_t0', combined=step)
+            analytic = self.noise_floor(experiment, roi, t0=t0, energy_window=energy_window,
+                                        method='analytic', combined=step)
+            metrics = self.snr_window(experiment, roi, energy_window, t0=t0, combined=step)
+            shots.append(step['shots'])
+            n_batches.append(step['n_batches'])
+            runs.append(step['runs'])
+            noise.append(floor['noise'])
+            noise_analytic.append(analytic['noise'])
+            signal.append(metrics['signal'])
+            snr.append(metrics['snr'])
+
+        shots = np.array(shots)
+        noise = np.array(noise)
+        return {'shots': shots,
+                'n_batches': np.array(n_batches),
+                'runs': runs,
+                'noise': noise,
+                'noise_analytic': np.array(noise_analytic),
+                'signal': np.array(signal),
+                'snr': np.array(snr),
+                'noise_sqrtn': noise[0] * np.sqrt(shots[0] / shots)}
+
     def svdplot(self, xval, yval, data, ncomp, figdim=(8,4), xlims = None, results = False):
         U, S, V = np.linalg.svd(data)
 

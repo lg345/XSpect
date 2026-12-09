@@ -18,7 +18,7 @@ from multiprocessing import Pool
 from tqdm import tqdm
 import warnings
 import psutil
-from collections import defaultdict
+from collections import defaultdict, Counter
 import pickle
 
 
@@ -60,7 +60,24 @@ class BatchAnalysis:
         self.patch_mode='average'
         self.arbitrary_filter=False
         self.hitfind=False
-        
+
+        # Per-run result cache. Primary analysis writes one file per run into
+        # cache_dir so that adding a run later only processes the new run; see
+        # primary_analysis_cached.
+        self.cache_dir='XSpect_processed'
+        self.cache_results=True
+        # Leave the derivable per-batch _err arrays out of the cache; they are
+        # std*sqrt(bincount) and nothing reads them back. Roughly a quarter of the
+        # file on a real XES run. Set False to cache them anyway.
+        self.cache_omit_derivable=True
+        self.increment=None
+        self.cache_method=None
+        # Optional sample name written into each run cache, so that cache_inventory
+        # can group runs by sample and merges refuse to mix samples. A label only:
+        # it is not part of the cache config. Existing caches can be tagged with
+        # XESAnalysis.tag_run_caches.
+        self.sample=None
+
     def aggregate_statistics(self):
         aggregated_stats = defaultdict(lambda: defaultdict(int))
         
@@ -161,6 +178,28 @@ class BatchAnalysis:
     def primary_analysis(self):
         raise AttributeError('The primary_analysis must be implemented by the child classes.')
 
+    def primary_analysis_range(self, experiment, run, shot_ranges, verbose=False, method=None):
+        try:
+            if method is None:
+                method = self.primary_analysis 
+            start, end = shot_ranges
+            return method(run=run, experiment=experiment, start_index=start, end_index=end, verbose=verbose)
+        except Exception as e:
+            # Return or log the exception with enough details
+            return {"error": str(e), "run": run, "shot_ranges": shot_ranges}
+
+    def _prepare_runs(self, experiment, verbose=False):
+        """
+        Work out anything the shot batches of a run must share, before they are
+        dispatched. The controller is pickled into every worker, so whatever is
+        set on self here reaches each batch. Nothing to do by default.
+        """
+        pass
+
+    def combine_analyzed_runs(self, analysis, average_laser_off=False):
+        """Aggregate `analyzed_runs`. Overridden where the binning is not in time."""
+        return analysis.combine_runs(self, average_laser_off=average_laser_off)
+
     def parse_run_shots(self, experiment, verbose=False):
         self.update_status("Parsing run shots.")
         run_shots_dict = {}
@@ -197,11 +236,172 @@ class BatchAnalysis:
 
 
 
-    def primary_analysis_parallel_range(self, cores, experiment, increment, start_index=None, end_index=None, verbose=False, method=None, tasktimeout=30):
+    def _cache_analyzed_runs(self, analysis, experiment):
+        """
+        Write one cache file per fully-processed run.
+
+        A batch that timed out or raised is dropped from `analyzed_runs` with only a
+        status line to show for it, so a run can finish looking healthy while being
+        quietly short of shots. Compare what came back against what was submitted
+        and refuse to cache any run that falls short, since a partial cache would
+        otherwise be reused indefinitely.
+
+        Parameters
+        ----------
+        analysis : SpectroscopyAnalysis
+            Supplies the cache helpers.
+        experiment : spectroscopy_experiment
+            Recorded as provenance and used to build the cache filenames.
+
+        Returns
+        -------
+        list of str
+            Paths written.
+        """
+        expected = Counter(int(run) for run, shot_range in self.run_shot_ranges)
+
+        found = defaultdict(list)
+        for batch in self.analyzed_runs:
+            found[int(batch.run_number)].append(batch)
+
+        written = []
+        for run in sorted(found):
+            n_found = len(found[run])
+            n_expected = expected.get(run, n_found)
+            if n_found < n_expected:
+                self.update_status(
+                    f"NOT caching run {run}: only {n_found} of {n_expected} shot batches "
+                    f"came back. Check this log for timeouts and raise tasktimeout; "
+                    f"caching now would make the shortfall permanent.")
+                continue
+            written.append(analysis.save_run_cache(
+                self, run, found[run], cache_dir=self.cache_dir,
+                experiment=experiment, complete=True, n_expected=n_expected,
+                omit_suffixes=None if self.cache_omit_derivable else ()))
+        return written
+
+    def primary_analysis_cached(self, cores, experiment, increment, runs=None, verbose=False,
+                                method=None, tasktimeout=30, average_laser_off=False,
+                                force=False, allow_mixed_samples=False):
+        """
+        Process only the runs that are not already cached, then merge them all.
+
+        This is the entry point that makes adding a run cheap: every run whose cache
+        is present, current and complete is loaded from disk, only the rest go
+        through `primary_analysis_parallel_range`, and the whole set is then
+        aggregated once. Runs are processed one at a time, which also keeps a single
+        slow run's timeout from costing the whole set.
+
+        Parameters
+        ----------
+        cores : int
+            Worker processes for the runs that need processing.
+        experiment : spectroscopy_experiment
+            The experiment being analyzed.
+        increment : int
+            Shots per batch.
+        runs : list, optional
+            Runs to analyze. Defaults to `self.runs`.
+        verbose : bool, optional
+            Passed through to the primary analysis.
+        method : callable, optional
+            Alternative per-batch analysis, passed through.
+        tasktimeout : int, optional
+            Per-batch timeout in seconds, passed through. The default of 30 is
+            easily exceeded by large batches; raise it if runs are being dropped.
+        average_laser_off : bool, optional
+            Passed to `combine_runs` through the merge.
+        force : bool, optional
+            Reprocess every run even if a usable cache exists.
+        allow_mixed_samples : bool, optional
+            Permit runs tagged with different samples, or with a sample other than
+            `self.sample`. Checked before any processing, so a refusal costs nothing.
+
+        Returns
+        -------
+        BatchAnalysis
+            This object, carrying the merged batches and combined results.
+        """
+        analysis = XESAnalysis()
+        requested = list(self.runs if runs is None else runs)
+        if not requested:
+            raise ValueError('No runs requested: set self.runs or pass runs=[...].')
+
+        # Must match what primary_analysis_parallel_range records, and must be set
+        # before the first cache lookup: otherwise the current config would lack
+        # increment while every cached payload carries it, and every run would
+        # look like a miss.
+        self.increment = increment
+        self.cache_method = method.__name__ if method is not None else 'primary_analysis'
+
+        # Refuse a mixed-sample request before spending the Pool on it. A run tagged
+        # with another sample is refused even when it is about to be reprocessed:
+        # retagging is done explicitly, with tag_run_caches.
+        samples = {}
+        for run in requested:
+            path = analysis.cache_path(self, run, cache_dir=self.cache_dir, experiment=experiment)
+            try:
+                samples[run] = analysis._normalize_sample(analysis.load_run_cache(path).get('sample'))
+            except Exception:
+                samples[run] = None
+        analysis.check_samples(samples, allow_mixed_samples=allow_mixed_samples,
+                                expected=self.sample, context='runs %s' % requested)
+
+        to_process = []
+        for run in requested:
+            if force:
+                to_process.append(run)
+                continue
+            usable, path, reason = analysis.cache_entry_status(self, run,
+                                                               cache_dir=self.cache_dir,
+                                                               experiment=experiment)
+            if usable:
+                self.update_status(f"Run {run}: using cache {path}")
+            else:
+                self.update_status(f"Run {run}: reprocessing ({reason})")
+                to_process.append(run)
+
+        if to_process:
+            # primary_analysis_parallel_range overwrites all of these. Restore them
+            # so an exception part-way through leaves the object as it was found,
+            # rather than scoped to a single run with a partial batch list.
+            saved = (self.runs, self.run_shots, self.run_shot_ranges,
+                     self.analyzed_runs, self.cache_results)
+            try:
+                self.cache_results = True
+                for run in to_process:
+                    self.runs = [run]
+                    # combine=False: a per-run aggregate would only be overwritten
+                    # by the merge below, and leaving partial summed arrays on the
+                    # object is worse than leaving none.
+                    self.primary_analysis_parallel_range(cores, experiment, increment,
+                                                         verbose=verbose, method=method,
+                                                         tasktimeout=tasktimeout,
+                                                         combine=False)
+            finally:
+                (self.runs, self.run_shots, self.run_shot_ranges,
+                 self.analyzed_runs, self.cache_results) = saved
+        else:
+            self.update_status('Every requested run was already cached.')
+
+        self.runs = requested
+
+        return analysis.merge_run_caches(self, runs=requested, cache_dir=self.cache_dir,
+                                         experiment=experiment,
+                                         average_laser_off=average_laser_off,
+                                         allow_mixed_samples=allow_mixed_samples)
+
+    def primary_analysis_parallel_range(self, cores, experiment, increment, start_index=None, end_index=None, verbose=False, method=None, tasktimeout=30, combine=True):
         analysis = XESAnalysis()
         self.update_status("Starting parallel analysis with shot ranges.")
+        # Record what produced these numbers so the cache config is complete:
+        # increment sets the batch boundaries and so the pooled error bars, and
+        # method= can redirect the per-batch analysis entirely.
+        self.increment = increment
+        self.cache_method = method.__name__ if method is not None else 'primary_analysis'
         self.parse_run_shots(experiment, verbose)
         self.break_into_shot_ranges(increment)
+        self._prepare_runs(experiment, verbose)
 
         #analyzed_runs = []
         self.analyzed_runs = []
@@ -288,9 +488,20 @@ class BatchAnalysis:
             self.update_status(f"Errors encountered during parallel processing: {len(errors)}")
         self.update_status(f"------------------------------") 
 
-        self.update_status(f"Combining analyzed_runs for each ROI.")
+        # Cache before combining: the Pool is the expensive part, so a failure in
+        # the aggregation should cost the aggregation and not the processing.
+        if self.cache_results:
+            self.update_status(f"Caching per-run results to {self.cache_dir}.")
+            self._cache_analyzed_runs(analysis, experiment)
 
-        analysis.combine_runs(self)
+        if combine:
+            if self.analyzed_runs:
+                self.update_status(f"Combining analyzed_runs for each ROI.")
+                self.combine_analyzed_runs(analysis)
+            else:
+                # combine_runs indexes runs[0]; without this an all-timeout run
+                # surfaces as a bare IndexError from inside the aggregation.
+                self.update_status("No shot batches survived; skipping combine_runs.")
 
         self.update_status(f"Analysis completed!")
 
@@ -298,10 +509,6 @@ class BatchAnalysis:
         filename =  str(filename) + '_' + datetime.now().strftime("%Y-%m-%d_%H%M%S") + '.pkl'
         with open(filename, 'wb') as file:
             pickle.dump(self, file, -1)
-
-def analyze_single_run(args):
-    obj,experiment, run, shot_ranges, verbose = args
-    return obj.primary_analysis_range(expFeriment, run, shot_ranges, verbose)
 
 
 
@@ -349,6 +556,39 @@ class XESBatchAnalysis(BatchAnalysis):
 class XESBatchAnalysisRotation(XESBatchAnalysis):
     def __init__(self):
         super().__init__()
+
+    def normalized_spectrum_scatter(self, f, reduced_key, indices_key):
+        """Per-bin spread of the per-shot *area-normalized* spectra.
+
+        The final data product is an area-normalized spectrum, and area
+        normalization cancels the X-ray intensity jitter that dominates the raw
+        per-shot spread. Normalizing each shot first and then taking the spread
+        carries that cancellation, and the correlation with the normalizer, for free -
+        there is no covariance term left to track by hand.
+
+        Must be called while `f.<reduced_key>` still holds the per-shot spectra, i.e.
+        before the temporal reduction overwrites nothing but also before
+        purge_all_keys drops them. Bins with fewer than two shots come back as NaN.
+
+        Returns the array and also sets it as `<reduced_key>_norm_std`, which
+        XESAnalysis.normalize_xes picks up to build `_normalized_std`.
+        """
+        spectra = getattr(f, reduced_key)
+        indices = getattr(f, indices_key)
+        n_bins = len(f.time_bins)
+
+        area = np.nansum(spectra, axis = 1)
+        normalized = spectra / np.where(area != 0, area, np.nan)[:, np.newaxis]
+
+        norm_std = np.full((n_bins, spectra.shape[1]), np.nan)
+        for i in np.arange(n_bins):
+            mask = (indices == i)
+            if np.sum(mask) > 1:
+                norm_std[i] = np.nanstd(normalized[mask], axis = 0)
+
+        setattr(f, reduced_key + '_norm_std', norm_std)
+        return norm_std
+
     def append_arbitrary_filtering(self,xes_experiment,verbose=False,basepath='.'):
         for run in self.runs:
             f=spectroscopy_run(xes_experiment,run,verbose=verbose,start_index=0,end_index=None)
@@ -583,13 +823,17 @@ class XESBatchAnalysisRotation(XESBatchAnalysis):
             setattr(f, label2 + '_reduced', np.flip(np.nansum(getattr(f, label2), axis = -1), axis = 1))
         
             label3 = label1 + '_reduced'
+            self.normalized_spectrum_scatter(f, label3, 'timing_bin_indices_simultaneous_laser')
             analysis.reduce_detector_temporal(f, label3, 'timing_bin_indices_simultaneous_laser', average = False)
-            self.keys_to_save.extend([label3 + '_time_binned', label3 + '_bincount', label3 + '_std'])
-            
-            
+            self.keys_to_save.extend([label3 + '_time_binned', label3 + '_bincount',
+                                      label3 + '_std', label3 + '_err', label3 + '_norm_std'])
+
+
             label4 = label2 + '_reduced'
+            self.normalized_spectrum_scatter(f, label4, 'timing_bin_indices_xray_not_laser')
             analysis.reduce_detector_temporal(f, label4, 'timing_bin_indices_xray_not_laser', average = False)
-            self.keys_to_save.extend([label4 + '_time_binned', label4 + '_bincount', label4 + '_std'])
+            self.keys_to_save.extend([label4 + '_time_binned', label4 + '_bincount',
+                                      label4 + '_std', label4 + '_err', label4 + '_norm_std'])
 
             pixels = getattr(f, label3 + '_time_binned').shape[1]
 
@@ -638,18 +882,6 @@ class XESBatchAnalysisRotation(XESBatchAnalysis):
 
         return f
 
-    def primary_analysis_range(self, experiment, run, shot_ranges, verbose=False, method=None):
-        try:
-            if method is None:
-                method = self.primary_analysis 
-            start, end = shot_ranges
-            return method(run=run, experiment=experiment, start_index=start, end_index=end, verbose=verbose)
-        except Exception as e:
-            # Return or log the exception with enough details
-            return {"error": str(e), "run": run, "shot_ranges": shot_ranges}
-
-
-    
     def hit_find(self,experiment,run,verbose=False,start_index=None,end_index=None):
         if end_index==None:
             end_index=self.end_index
@@ -850,12 +1082,28 @@ class ScanAnalysis_1D(BatchAnalysis):
         pass
     def primary_analysis(self,experiment,run,verbose=False):
         f=spectroscopy_run(experiment,run=run,verbose=True)
-        if self.scattering==True:
-            f.load_sum_run_scattering('epix10k2M/azav_azav')
-            f.ipm=f.scattering[:]
         analysis=XASAnalysis()
         f.get_run_shot_properties()
         f.load_run_keys(self.keys,self.friendly_names)
+
+        # Keep the raw ipm channel under its own key. 'ipm' is the normalization
+        # channel and may be replaced by the scattering signal below, so shot
+        # filters should be added on 'ipm_raw' to act on the real ipm values.
+        if hasattr(f, 'ipm'):
+            f.ipm_raw = np.array(f.ipm)
+
+        if self.scattering==True:
+            f.load_sum_run_scattering('epix10k2M/azav_azav')
+            if f.scattering.shape[0] != f.total_shots:
+                raise ValueError('Scattering normalization has %d shots but the run has %d shots. load_sum_run_scattering ignores start_index/end_index.' % (f.scattering.shape[0], f.total_shots))
+            f.ipm=f.scattering[:]
+            f.update_status('Normalization channel (ipm) taken from scattering: epix10k2M/azav_azav. Raw ipm retained as ipm_raw.')
+        else:
+            f.update_status('Normalization channel (ipm) taken from the loaded ipm key. Also available as ipm_raw.')
+
+        for fil in self.filters:
+            analysis.filter_shots(f,fil['FilterType'],fil['FilterKey'],fil['FilterThreshold'])
+
         with h5py.File(f.run_file, 'r') as fh:
             try:
                 scanlist = list(fh['scan'].keys())
@@ -881,32 +1129,123 @@ class ScanAnalysis_1D(BatchAnalysis):
         return f
 
 class ScanAnalysis_1D_XES(BatchAnalysis):
+    # Both decide the scanvar numbers and neither is in _CACHE_CONFIG_KEYS:
+    # `scattering` swaps the normalization channel to the azimuthal average and
+    # `filters` decides which shots are binned at all. See cache_config.
+    cache_config_extra_keys = ('scattering', 'filters')
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        pass
+        self.scattering = False
+        # Separate from the temporal cache: both name their files
+        # <experiment>_RunNNNN.pkl, so sharing a directory would let one analysis
+        # overwrite the other's cache of the same run.
+        self.cache_dir = os.path.join('XSpect_processed', 'scanvar_batches')
+        # Filled by _prepare_runs: the scan setpoints of each whole run, shared by
+        # every shot batch of that run.
+        self.scanvar_bins_by_run = {}
 
-    def primary_analysis(self,experiment,run,verbose=False):
-        f=spectroscopy_run(experiment,run=run,verbose=True)
+    def _read_scan(self, run_file, start_index=0, end_index=None):
+        """Per-shot scan variable over [start_index, end_index), and the motor name."""
+        end = None if end_index == -1 else end_index
+        with h5py.File(run_file, 'r') as fh:
+            if 'scan' not in fh or 'var0' not in fh['scan']:
+                raise ValueError('%s has no scan/var0; it is not a scan run.' % run_file)
+            scanlist = list(fh['scan'].keys())
+            scan = np.array(fh['scan/var0'][start_index:end])
+        motorname = [item for item in scanlist if 'var0' not in item]
+        motorname = [item for item in motorname if 'varStep' not in item]
+        return scan, motorname
+
+    def scan_setpoints(self, experiment, run):
+        """
+        The scan setpoints of a whole run, honouring end_index.
+
+        A shot batch sees only part of a step scan, so it cannot work out the scan
+        axis from its own shots. Every batch of a run takes it from here instead.
+        """
+        run_file = spectroscopy_run(experiment, run).run_file
+        end = None
+        if self.end_index is not None and self.end_index != -1:
+            end = self.end_index + 1  # inclusive, as in break_into_shot_ranges
+        scan, _ = self._read_scan(run_file, 0, end)
+        return np.unique(scan[np.isfinite(scan)])
+
+    def _prepare_runs(self, experiment, verbose=False):
+        self.scanvar_bins_by_run = {}
+        for run in self.runs:
+            bins = self.scan_setpoints(experiment, run)
+            self.scanvar_bins_by_run[run] = bins
+            self.update_status('Run %s: %d scan setpoints from %.4g to %.4g'
+                               % (run, bins.shape[0], bins[0], bins[-1]))
+
+    def combine_analyzed_runs(self, analysis, average_laser_off=False):
+        if average_laser_off:
+            raise ValueError('average_laser_off is not implemented for scanvar analysis.')
+        return analysis.combine_scanvar_batches(self)
+
+    def spectrum_error(self, f, reduced_key):
+        """Error on a spatially reduced, scanvar-binned spectrum.
+
+        The stored spectrum is a sum over the shots in each bin, so its error is the
+        per-shot spread of the summed spectra scaled by sqrt(number of shots). Bins
+        with fewer than two shots come back as NaN. Flipped to match the spectrum.
+        """
+        spectrum_std = getattr(f, reduced_key + '_spectrum_std')
+        counts = getattr(f, reduced_key + '_bincount')
+        err = spectrum_std * np.sqrt(counts)[:, None]
+        err[counts < 2] = np.nan
+        return np.flip(err, axis = 1)
+
+    def primary_analysis(self,experiment,run,verbose=False,start_index=None,end_index=None):
+        """
+        Scanvar-binned XES for one run, or for one shot batch of it.
+
+        Called with a shot range by primary_analysis_parallel_range, and without one
+        for a whole run. Either way the scan axis is that of the whole run, so the
+        batches of a run line up and combine_scanvar_batches can sum them. The
+        returned object is purged down to the binned results.
+        """
+        if end_index==None:
+            end_index=self.end_index
+        if start_index==None:
+            try:
+                start_index=self.start_index
+            except AttributeError:
+                start_index=0
+
+        f=spectroscopy_run(experiment,run=run,verbose=verbose,start_index=start_index,end_index=end_index)
         analysis=XESAnalysis()
         f.get_run_shot_properties()
         f.load_run_keys(self.keys,self.friendly_names)
 
+        # Keep the raw ipm channel under its own key. 'ipm' is the normalization
+        # channel and may be replaced by the scattering signal below, so shot
+        # filters should be added on 'ipm_raw' to act on the real ipm values.
+        if hasattr(f, 'ipm'):
+            f.ipm_raw = np.array(f.ipm)
+
         if self.scattering==True:
             f.load_sum_run_scattering('epix10k2M/azav_azav')
+            if f.scattering.shape[0] != f.total_shots:
+                raise ValueError('Scattering normalization has %d shots but the run has %d shots.' % (f.scattering.shape[0], f.total_shots))
             f.ipm=f.scattering[:]
-            
-        with h5py.File(f.run_file, 'r') as fh:
-            try:
-                scanlist = list(fh['scan'].keys())
-                setattr(f, 'scan', fh['scan/var0'][:])
-                motorname = [item for item in scanlist if 'var0' not in item]
-                motorname = [item for item in motorname if 'varStep' not in item]
-                setattr(f, 'motorname', motorname)
-            except:
-                pass
+            f.update_status('Normalization channel (ipm) taken from scattering: epix10k2M/azav_azav. Raw ipm retained as ipm_raw.')
+        else:
+            f.update_status('Normalization channel (ipm) taken from the loaded ipm key. Also available as ipm_raw.')
+
+        for fil in self.filters:
+            analysis.filter_shots(f,fil['FilterType'],fil['FilterKey'],fil['FilterThreshold'])
+
+        f.scan, f.motorname = self._read_scan(f.run_file, start_index, end_index)
+        if f.scan.shape[0] != f.total_shots:
+            raise ValueError('scan/var0 has %d shots but the run has %d shots.' % (f.scan.shape[0], f.total_shots))
+        scanvar_bins = self.scanvar_bins_by_run.get(run)
+        if scanvar_bins is None:
+            scanvar_bins = self.scan_setpoints(experiment, run)
 
         if self.use_droplets:
-            analysis.droplet_reconstruction(f, self.key_epix, self.friendly_name_epix, rois = self.rois, shot_range = [self.start_index, self.end_index])
+            analysis.droplet_reconstruction(f, self.key_epix, self.friendly_name_epix, rois = self.rois, shot_range = [start_index, end_index])
         else:
             f.load_run_key_delayed(self.key_epix,self.friendly_name_epix,rois=self.import_roi,combine = self.combine_rois)
             analysis.apply_roi(f, self.friendly_name_epix[0], rois = self.rois, combine = self.combine_rois)
@@ -914,13 +1253,16 @@ class ScanAnalysis_1D_XES(BatchAnalysis):
         self.roi_list = [attr for attr in dir(f) if 'epix_ROI' in attr]
         self.keys_to_save.extend(['roi_list'])
 
-        analysis.bin_uniques(f,'scan')
+        analysis.bin_scanvar(f, 'scan', scanvar_bins)
         analysis.union_shots(f,'ipm',['simultaneous','laser'])
         analysis.separate_shots(f,'ipm',['xray','laser'])
         analysis.union_shots(f,'scan',['simultaneous','laser'])
         analysis.separate_shots(f,'scan',['xray','laser'])
         analysis.union_shots(f,'scanvar_indices',['simultaneous','laser'])
         analysis.separate_shots(f,'scanvar_indices',['xray','laser'])
+
+        analysis.reduce_detector_1D(f, 'ipm_simultaneous_laser', 'scanvar_bins', 'scanvar_indices_simultaneous_laser', average = False)
+        analysis.reduce_detector_1D(f, 'ipm_xray_not_laser', 'scanvar_bins', 'scanvar_indices_xray_not_laser', average = False)
 
         for ii, roi in enumerate(self.roi_list):
             if not self.use_droplets:
@@ -955,16 +1297,34 @@ class ScanAnalysis_1D_XES(BatchAnalysis):
             label2 = roi + '_xray_not_laser'
             analysis.reduce_det_scanvar(f, label2, 'scanvar_indices_xray_not_laser', 'scanvar_bins')
         
+            # _reduced_spectrum_std is the per-shot spread, flipped like the spectrum;
+            # it is what combine_scanvar_batches pools across batches.
+            # _reduced_std is the error on this batch's summed spectrum.
             label3 = label1 + '_scanvar_reduced'
             setattr(f, label3 + '_reduced', np.flip(np.nansum(getattr(f, label3), axis = -1), axis = 1))
-            # self.keys_to_save.extend([label3 + '_time_binned', label3 + '_bincount', label3 + '_std'])
-            
+            setattr(f, label3 + '_reduced_std', self.spectrum_error(f, label3))
+            setattr(f, label3 + '_reduced_spectrum_std', np.flip(getattr(f, label3 + '_spectrum_std'), axis = 1))
+
             label4 = label2 + '_scanvar_reduced'
             setattr(f, label4 + '_reduced', np.flip(np.nansum(getattr(f, label4), axis = -1), axis = 1))
-            # self.keys_to_save.extend([label4 + '_time_binned', label4 + '_bincount', label4 + '_std'])
-        
-        # analysis.reduce_det_scanvar(f,'epix_simultaneous_laser','scanvar_indices_simultaneous_laser','scanvar_bins')
-        # analysis.reduce_det_scanvar(f,'epix_xray_not_laser','scanvar_indices_xray_not_laser','scanvar_bins')
+            setattr(f, label4 + '_reduced_std', self.spectrum_error(f, label4))
+            setattr(f, label4 + '_reduced_spectrum_std', np.flip(getattr(f, label4 + '_spectrum_std'), axis = 1))
 
+        # Keep only the binned results. The per-shot ROI images are tens of GB per
+        # run and the h5py handle cannot be pickled, so neither can go back from a
+        # Pool worker or into the run cache.
+        f.roi_list = self.roi_list
+        keys_to_keep = list(self.keys_to_save) + ['roi_list', 'run_shots', 'total_shots',
+                                                  'scanvar_bins', 'motorname']
+        for arm in ('simultaneous_laser', 'xray_not_laser'):
+            keys_to_keep += ['ipm_%s_scanvar_binned' % arm, 'ipm_%s_bincount' % arm]
+            for roi in self.roi_list:
+                label = '%s_%s_scanvar_reduced' % (roi, arm)
+                keys_to_keep += [label + '_reduced', label + '_reduced_std',
+                                 label + '_reduced_spectrum_std', label + '_bincount']
+        keys_to_keep += [roi + '_energy' for roi in self.roi_list]
+        if hasattr(f, 'h5'):
+            f.close_h5()
+        f.purge_all_keys(keys_to_keep)
 
         return f
