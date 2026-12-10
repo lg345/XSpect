@@ -1,7 +1,94 @@
+import multiprocessing
+import os
+
 import h5py
 import numpy as np
 import time
 from datetime import datetime
+
+# Parallel reads of virtual datasets (LCLS-II joined smalldata files over _partN.h5 files).
+# Only small per-shot arrays qualify; detector arrays are read per batch elsewhere.
+_PARALLEL_MAX_BYTES = 256 * 1024**2
+_PARALLEL_TIMEOUT_S = 60
+
+
+def _read_sources(task):
+    """Read whole source datasets from one part file (runs in a worker process)."""
+    path, items = task
+    with h5py.File(path, "r") as fh:
+        return [(key, lo, hi, fh[dset][()]) for key, dset, lo, hi in items]
+
+
+def _plan_virtual_read(fh, key):
+    """Source blocks [(file, dataset, first_row, last_row)] of a virtual dataset, or None if not a simple row split."""
+    d = fh[key]
+    if not d.is_virtual or d.size * d.dtype.itemsize > _PARALLEL_MAX_BYTES:
+        return None
+    blocks = []
+    for m in d.virtual_sources():
+        if (
+            m.src_space.get_select_type() != h5py.h5s.SEL_ALL
+            or m.vspace.get_select_type() != h5py.h5s.SEL_HYPERSLABS
+            or m.vspace.get_select_hyper_nblocks() != 1
+        ):
+            return None
+        lo, hi = m.vspace.get_select_bounds()
+        if any(a != 0 or b != n - 1 for a, b, n in zip(lo[1:], hi[1:], d.shape[1:])):
+            return None
+        path = m.file_name
+        if not os.path.isabs(path):
+            path = os.path.join(os.path.dirname(os.path.abspath(fh.filename)), path)
+        blocks.append((path, m.dset_name, lo[0], hi[0]))
+    rows = sorted((lo, hi) for _, _, lo, hi in blocks)
+    if (
+        len(rows) < 2
+        or rows[0][0] != 0
+        or rows[-1][1] != d.shape[0] - 1
+        or any(b[0] != a[1] + 1 for a, b in zip(rows, rows[1:]))
+    ):
+        return None
+    return blocks
+
+
+def read_virtual_parallel(run_file, keys):
+    """Read small virtual datasets by reading their part files in parallel; returns {} to mean "read serially"."""
+    # A cold serial read of a joined smalldata file touches every part file one after another
+    # (~1.5 s for four per-shot keys on S3DF Weka); reading the parts in parallel takes ~0.3 s.
+    if (
+        "fork" not in multiprocessing.get_all_start_methods()
+        or multiprocessing.current_process().daemon
+    ):
+        return {}
+    try:
+        tasks, out = {}, {}
+        with h5py.File(run_file, "r") as fh:
+            for key in keys:
+                if key not in fh:
+                    continue
+                blocks = _plan_virtual_read(fh, key)
+                if blocks is None:
+                    continue
+                out[key] = np.empty(fh[key].shape, fh[key].dtype)
+                for path, dset, lo, hi in blocks:
+                    tasks.setdefault(path, []).append((key, dset, lo, hi))
+        if len(tasks) < 2:
+            return {}
+        if hasattr(os, "sched_getaffinity"):
+            cpus = len(os.sched_getaffinity(0))
+        else:
+            cpus = os.cpu_count() or 1
+        with multiprocessing.get_context("fork").Pool(min(len(tasks), cpus, 16)) as pool:
+            results = pool.map_async(_read_sources, list(tasks.items())).get(
+                _PARALLEL_TIMEOUT_S
+            )
+        for res in results:
+            for key, lo, hi, arr in res:
+                if arr.shape != out[key][lo : hi + 1].shape or arr.dtype != out[key].dtype:
+                    return {}
+                out[key][lo : hi + 1] = arr
+        return out
+    except Exception:
+        return {}
 
 
 class spectroscopy_run:
@@ -62,31 +149,21 @@ class spectroscopy_run:
         """
         Retrieves shot properties from the run file.
         """
+        # each mask is read once (it used to be read up to three times)
+        keys = ["lightStatus/xray", "lightStatus/laser"]
+        fast = read_virtual_parallel(self.run_file, keys)
+        shots = slice(self.start_index, None if self.end_index == -1 else self.end_index)
         with h5py.File(self.run_file, "r") as fh:
-            if self.end_index == -1:
-                self.total_shots = fh["lightStatus/xray"][self.start_index :].shape[0]
-                xray_total = np.sum(fh["lightStatus/xray"][self.start_index :])
-                laser_total = np.sum(fh["lightStatus/laser"][self.start_index :])
-                self.xray = np.array(fh["lightStatus/xray"][self.start_index :])
-                self.laser = np.array(fh["lightStatus/laser"][self.start_index :])
-                self.simultaneous = np.logical_and(self.xray, self.laser)
-            else:
-                self.total_shots = fh["lightStatus/xray"][
-                    self.start_index : self.end_index
-                ].shape[0]
-                xray_total = np.sum(
-                    fh["lightStatus/xray"][self.start_index : self.end_index]
-                )
-                laser_total = np.sum(
-                    fh["lightStatus/laser"][self.start_index : self.end_index]
-                )
-                self.xray = np.array(
-                    fh["lightStatus/xray"][self.start_index : self.end_index]
-                )
-                self.laser = np.array(
-                    fh["lightStatus/laser"][self.start_index : self.end_index]
-                )
-                self.simultaneous = np.logical_and(self.xray, self.laser)
+            xray, laser = (
+                np.array(fast[key][shots]) if key in fast else np.array(fh[key][shots])
+                for key in keys
+            )
+        self.total_shots = xray.shape[0]
+        xray_total = np.sum(xray)
+        laser_total = np.sum(laser)
+        self.xray = xray
+        self.laser = laser
+        self.simultaneous = np.logical_and(self.xray, self.laser)
 
         self.run_shots = {
             "Total": self.total_shots,
@@ -116,10 +193,14 @@ class spectroscopy_run:
             Corresponding list of friendly names for the keys.
         """
         start = time.time()
+        fast = read_virtual_parallel(self.run_file, keys)
+        shots = slice(self.start_index, None if self.end_index == -1 else self.end_index)
         with h5py.File(self.run_file, "r") as fh:
             for key, name in zip(keys, friendly_names):
                 try:
-                    if self.end_index == -1:
+                    if key in fast:
+                        setattr(self, name, np.array(fast[key][shots]))
+                    elif self.end_index == -1:
                         setattr(self, name, np.array(fh[key][self.start_index :]))
                     else:
                         setattr(
