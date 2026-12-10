@@ -7,7 +7,6 @@ All results written to run.results[key].
 """
 
 import numpy as np
-from scipy.ndimage import rotate
 from XSpect.analysis.registry import register_step, register_reduction
 
 
@@ -509,6 +508,9 @@ def rotate_detector(run, **kwargs):
     # The old XESBatchAnalysisRotation uses [0,1] for the static case
     if data.ndim == 3 and axes == [0, 1]:
         axes = [1, 2]
+
+    # imported here, not at module level: scipy.ndimage costs ~0.45 s of every pipeline start-up
+    from scipy.ndimage import rotate
 
     reshape = kwargs.get("reshape", False)
     rotated = rotate(data, angle=angle, axes=axes, reshape=reshape)
