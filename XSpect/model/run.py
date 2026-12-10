@@ -260,9 +260,9 @@ class spectroscopy_run:
                     if transpose:
                         # row_range is in the transposed frame (axis 1 after transpose).
                         # In the raw HDF5 frame the transposed row axis is axis 2.
-                        data = np.array(fh[key][shot_slice, :, r0:r1])
+                        data = fh[key][shot_slice, :, r0:r1]  # h5py slicing already returns a new array
                     else:
-                        data = np.array(fh[key][shot_slice, r0:r1, :])
+                        data = fh[key][shot_slice, r0:r1, :]
                     # Record the crop origin so downstream steps can translate
                     # absolute (full-frame) ROI coordinates into cropped-array
                     # coordinates automatically. Stored per detector name.
@@ -270,7 +270,7 @@ class spectroscopy_run:
                         self._row_offset = {}
                     self._row_offset[name] = r0
                 else:
-                    data = np.array(fh[key][shot_slice, :, :])
+                    data = fh[key][shot_slice, :, :]
 
                 if transpose:
                     data = np.transpose(data, axes=(0, 2, 1))
