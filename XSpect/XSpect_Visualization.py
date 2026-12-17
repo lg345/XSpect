@@ -360,10 +360,17 @@ class XASVisualization(SpectroscopyVisualization):
         xas_analysis.summed_norm_off = summed_norm_off
 
 
-    def plot_2d_difference_spectrum(self,xas_analysis,vmin=None,vmax=None):
+    def plot_2d_difference_spectrum(self,xas_analysis,vmin=None,vmax=None,alldarks=False):
         laser_on_spectrum=xas_analysis.summed_laser_on/xas_analysis.summed_norm_on
         laser_off_spectrum=np.divide(np.nansum(xas_analysis.summed_laser_off,axis=0),np.nansum(xas_analysis.summed_norm_off,axis=0))
+        self.laser_on=laser_on_spectrum
+        self.laser_off=laser_off_spectrum
+        # laser_off is already pooled over time bins above, so alldarks only matters
+        # if a per-time-bin (2D) dark ever reaches this point
+        if alldarks and np.ndim(laser_off_spectrum) == 2:
+            laser_off_spectrum = np.nanmean(laser_off_spectrum, axis=0)
         difference_spectrum=laser_on_spectrum-laser_off_spectrum
+
         self.difference_spectrum=difference_spectrum
         setattr(xas_analysis,'difference_spectrum',difference_spectrum)
         setattr(xas_analysis,'laser_on_spectrum',laser_on_spectrum)
