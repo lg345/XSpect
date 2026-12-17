@@ -32,7 +32,7 @@ class XSpectGUI:
             'Key': ['epics/ccm_E', 'epicsUser/ccm_E_setpoint', 'tt/ttCorr', 
                     'epics/lxt_ttc', 'enc/lasDelay', 'ipm4/sum', 'ipm4/sum', 
                     'tt/AMPL', 'epix_2/ROI_0_sum'],
-            'Alias': ['ccm', 'ccm_E_setpoint', 'time_tool_correction', 'lxt_ttc', 
+            'Alias': ['energy', 'energy_E_setpoint', 'time_tool_correction', 'lxt_ttc', 
                       'encoder', 'ipm', 'ipm5', 'time_tool_ampl', 'epix']
         })
         

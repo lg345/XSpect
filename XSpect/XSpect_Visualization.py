@@ -304,6 +304,14 @@ class XESVisualization(SpectroscopyVisualization):
                         plt.legend()
                     plt.tight_layout()
 
+def _first_attr(obj, *names):
+    # the legacy controller renamed ccm -> energy (xcs101632226); accept either so
+    # analysis objects and pickles from before the rename still plot
+    for name in names:
+        if hasattr(obj, name):
+            return getattr(obj, name)
+    raise AttributeError('none of %s found on %s' % (names, type(obj).__name__))
+
 class XASVisualization(SpectroscopyVisualization):
     def __init__(self):
         self.vmin=-0.1
@@ -323,10 +331,11 @@ class XASVisualization(SpectroscopyVisualization):
         norm_laser = getattr(xas_analysis.analyzed_runs[0], norm_laser_key)
 
         try:
-            ccm_bins = getattr(xas_analysis.analyzed_runs[0], 'ccm_energies')
-            setattr(xas_analysis, 'ccm_bins', ccm_bins)
-        except:
-            pass
+            energy_bins = _first_attr(xas_analysis.analyzed_runs[0], 'energies', 'ccm_energies')
+            setattr(xas_analysis, 'energy_bins', energy_bins)
+        except AttributeError:
+            # only needed when interpolate=True
+            energy_bins = getattr(xas_analysis, 'energy_bins', getattr(xas_analysis, 'ccm_bins', None))
 
         summed_laser_on = np.zeros_like(xas_laser)
         summed_laser_off = np.zeros_like(xas)
@@ -335,7 +344,7 @@ class XASVisualization(SpectroscopyVisualization):
 
         for idx, run in enumerate(xas_analysis.analyzed_runs):
             if idx > 0 and interpolate:
-                ccm = getattr(run, 'ccm_energies')
+                ccm = _first_attr(run, 'energies', 'ccm_energies')
                 time = np.arange(xas_laser.shape[0])  # assuming time axis is the first dimension
 
                 interp_laser_on = interp2d(ccm, time, getattr(run, xas_laser_key), fill_value=0, bounds_error=False)
@@ -344,10 +353,10 @@ class XASVisualization(SpectroscopyVisualization):
                 interp_norm_off = interp2d(ccm, time, getattr(run, norm_key), fill_value=0, bounds_error=False)
 
                 for t in time:
-                    summed_laser_on[t, :] += interp_laser_on(ccm_bins, t)
-                    summed_laser_off[t, :] += interp_laser_off(ccm_bins, t)
-                    summed_norm_on[t, :] += interp_norm_on(ccm_bins, t)
-                    summed_norm_off[t, :] += interp_norm_off(ccm_bins, t)
+                    summed_laser_on[t, :] += interp_laser_on(energy_bins, t)
+                    summed_laser_off[t, :] += interp_laser_off(energy_bins, t)
+                    summed_norm_on[t, :] += interp_norm_on(energy_bins, t)
+                    summed_norm_off[t, :] += interp_norm_off(energy_bins, t)
             else:
                 summed_laser_on += np.array(getattr(run, xas_laser_key))
                 summed_laser_off += np.array(getattr(run, xas_key))
@@ -383,7 +392,7 @@ class XASVisualization(SpectroscopyVisualization):
             vmin = -vmax
         contlevels = np.linspace(vmin*0.5, vmax*0.5, 20)
         
-        plt.contourf(xas_analysis.ccm_bins, xas_analysis.time_bins, difference_spectrum, contlevels, cmap = 'RdBu',extend="max",vmin=self.vmin,vmax=self.vmax)
+        plt.contourf(_first_attr(xas_analysis, 'energy_bins', 'ccm_bins'), xas_analysis.time_bins, difference_spectrum, contlevels, cmap = 'RdBu',extend="max",vmin=self.vmin,vmax=self.vmax)
         plt.colorbar()
         plt.xlabel('Energy (keV)')
         plt.ylabel('Time (ps)')
@@ -419,6 +428,6 @@ class XASVisualization(SpectroscopyVisualization):
         difference = laser_on - laser_off
         setattr(xas_analysis, 'difference_trace', difference)
         plt.figure(dpi=100)
-        plt.plot(xas_analysis.ccm_bins, difference)
+        plt.plot(_first_attr(xas_analysis, 'energy_bins', 'ccm_bins'), difference)
         plt.xlabel('Energy (keV)')
         plt.ylabel(r'$\Delta XAS$')
