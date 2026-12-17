@@ -732,7 +732,7 @@ class XASBatchAnalysis(BatchAnalysis):
                 ccm_val = getattr(f, 'ccm_E_setpoint')
                 elist = np.unique(ccm_val)
                 setattr(self, 'ccm_bins', elist)
-            except KeyError as e:
+            except (KeyError, AttributeError) as e:
                 self.update_status('Key does not exist: %s' % e.args[0])
                 elist = np.linspace(self.minccm,self.maxccm,self.numpoints_ccm)
                 setattr(self, 'ccm_bins', elist)
@@ -785,7 +785,7 @@ class XASBatchAnalysis_1D_ccm(BatchAnalysis):
                 ccm_val = getattr(f, 'ccm_E_setpoint')
                 elist = np.unique(ccm_val)
                 setattr(self, 'ccm_bins', elist)
-            except KeyError as e:
+            except (KeyError, AttributeError) as e:
                 self.update_status('Key does not exist: %s' % e.args[0])
                 elist = np.linspace(self.minccm,self.maxccm,self.numpoints_ccm)
                 setattr(self, 'ccm_bins', elist)
