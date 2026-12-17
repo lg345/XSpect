@@ -965,6 +965,10 @@ class ScanAnalysis_1D_XES(BatchAnalysis):
         
         # analysis.reduce_det_scanvar(f,'epix_simultaneous_laser','scanvar_indices_simultaneous_laser','scanvar_bins')
         # analysis.reduce_det_scanvar(f,'epix_xray_not_laser','scanvar_indices_xray_not_laser','scanvar_bins')
+        # ipm binned per scan step so each step can be normalized by its own incident flux
+        analysis.reduce_det_scanvar(f,'ipm_simultaneous_laser','scanvar_indices_simultaneous_laser','scanvar_bins')
+        analysis.reduce_det_scanvar(f,'ipm_xray_not_laser','scanvar_indices_xray_not_laser','scanvar_bins')
 
 
         return f
+
