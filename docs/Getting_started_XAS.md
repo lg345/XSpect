@@ -91,7 +91,7 @@ These lists are passed to `set_key_aliases` which creates the key aliases.
 
 ``` py
 keys=['epics/ccm_E', 'epicsUser/ccm_E_setpoint', 'tt/ttCorr', 'epics/lxt_ttc', 'enc/lasDelay', 'ipm4/sum', 'tt/AMPL', 'epix_2/ROI_0_sum'] 
-names=['ccm', 'ccm_E_setpoint', 'time_tool_correction', 'lxt_ttc', 'encoder', 'ipm', 'time_tool_ampl', 'epix']
+names=['energy', 'energy_E_setpoint', 'time_tool_correction', 'lxt_ttc', 'encoder', 'ipm', 'time_tool_ampl', 'epix']
 xas.set_key_aliases(keys,names)
 ```
 
@@ -159,14 +159,14 @@ xas.primary_analysis_loop(xas_experiment, verbose=True)
     Shots (12182) separated for detector epix on filters: xray and laser into epix_xray_laser
     Shots combined for detector ipm on filters: simultaneous and laser into ipm_simultaneous_laser
     Shots (12182) separated for detector ipm on filters: xray and laser into ipm_xray_laser
-    Shots combined for detector ccm on filters: simultaneous and laser into ccm_simultaneous_laser
-    Shots (12182) separated for detector ccm on filters: xray and laser into ccm_xray_laser
+    Shots combined for detector energy on filters: simultaneous and laser into energy_simultaneous_laser
+    Shots (12182) separated for detector energy on filters: xray and laser into energy_xray_laser
     Generated timing bins from -0.500000 to 2.000000 in 25 steps.
-    Generated ccm bins from 7.105000 to 7.156500 in 54 steps.
+    Generated energy bins from 7.105000 to 7.156500 in 54 steps.
     Shots combined for detector timing_bin_indices on filters: simultaneous and laser into timing_bin_indices_simultaneous_laser
     Shots (12182) separated for detector timing_bin_indices on filters: xray and laser into timing_bin_indices_xray_laser
-    Shots combined for detector ccm_bin_indices on filters: simultaneous and laser into ccm_bin_indices_simultaneous_laser
-    Shots (12182) separated for detector ccm_bin_indices on filters: xray and laser into ccm_bin_indices_xray_laser
+    Shots combined for detector energy_bin_indices on filters: simultaneous and laser into energy_bin_indices_simultaneous_laser
+    Shots (12182) separated for detector energy_bin_indices on filters: xray and laser into energy_bin_indices_xray_laser
     Detector epix_simultaneous_laser binned in time into key: epix_simultaneous_laser_time_energy_binned
     Detector epix_xray_not_laser binned in time into key: epix_xray_not_laser_time_energy_binned
     Detector ipm_simultaneous_laser binned in time into key: ipm_simultaneous_laser_time_energy_binned
@@ -219,7 +219,7 @@ norm = np.average(xas.analyzed_runs[0].ipm_xray_not_laser_time_energy_binned, ax
 Then the laser off spectrum can be plotted versus the monochromator energies.
 
 ``` py
-plt.plot(xas.analyzed_runs[0].ccm_energies, y/norm, label="Laser-off")
+plt.plot(xas.analyzed_runs[0].energies, y/norm, label="Laser-off")
 plt.xlabel("Energy (eV)")
 plt.ylabel("Normalized XAS")
 plt.legend()
