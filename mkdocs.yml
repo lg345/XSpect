@@ -28,6 +28,9 @@ nav:
     - XAS: Getting_started_XAS.md
     - XES: Getting_started_XES.md
     - Post-processing: Post_Processing.md
+  - Development:
+    - Integration review (Dec 2026): integration_review_2026-12.md
+    - Real-data comparison tools: realdata_tools.md
   - Source (legacy):
     - XSpect_Analysis: XSpect_Analysis.md
     - XSpect_Controller: XSpect_Controller.md
