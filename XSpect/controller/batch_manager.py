@@ -167,11 +167,11 @@ def _load_batch_from_hdf5(
                     if transpose:
                         # row_range is in the transposed frame; in the raw HDF5 frame
                         # the transposed row axis is axis 2 — slice there for efficiency.
-                        data = np.array(fh[hdf5_path][abs_start:abs_end, :, r0:r1])
+                        data = fh[hdf5_path][abs_start:abs_end, :, r0:r1]  # h5py slicing already returns a new array
                     else:
-                        data = np.array(fh[hdf5_path][abs_start:abs_end, r0:r1, :])
+                        data = fh[hdf5_path][abs_start:abs_end, r0:r1, :]
                 else:
-                    data = np.array(fh[hdf5_path][abs_start:abs_end, :, :])
+                    data = fh[hdf5_path][abs_start:abs_end, :, :]
                 if transpose:
                     data = np.transpose(data, axes=(0, 2, 1))
                 setattr(batch_run, name, data)

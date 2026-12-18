@@ -77,7 +77,7 @@ class TestReduceDetectorCCM:
         step(xas_run, on="ipm", ccm_bin_key="ccm_bin_indices")
         result = getattr(xas_run, "ipm_energy_binned")
         assert result is not None
-        assert result.shape == (51,)  # len(ccm_bins)
+        assert result.shape == (50,)  # len(ccm_energies): one bin per energy point
 
     def test_reduce_ccm_2d(self, xas_run):
         get_step("make_ccm_axis")(xas_run, energies=[7100, 7200, 50])
@@ -86,7 +86,7 @@ class TestReduceDetectorCCM:
         step = get_step("reduce_detector_ccm")
         step(xas_run, on="epix_ROI_1", ccm_bin_key="ccm_bin_indices")
         result = getattr(xas_run, "epix_ROI_1_energy_binned")
-        assert result.shape == (51, 60)  # (n_bins, n_pixels)
+        assert result.shape == (50, 60)  # (n_energies, n_pixels)
 
     def test_reduce_ccm_average(self, xas_run):
         get_step("make_ccm_axis")(xas_run, energies=[7100, 7200, 50])
@@ -116,7 +116,7 @@ class TestReduceDetectorCCMTemporal:
         result = getattr(xas_run, "epix_ROI_1_time_energy_binned")
         assert result is not None
         # Should be (time_bins x energy_bins x pixels)
-        assert result.shape == (15, 21, 60)
+        assert result.shape == (15, 20, 60)
 
     def test_2d_reduction_scalar(self, xas_run):
         get_step("time_binning")(xas_run, bins=[-1, 5, 10], lxt_key="lxt_ttc")
@@ -129,4 +129,4 @@ class TestReduceDetectorCCMTemporal:
              ccm_bin_key="ccm_bin_indices")
         result = getattr(xas_run, "ipm_time_energy_binned")
         # Should be (time_bins x energy_bins)
-        assert result.shape == (10, 21)
+        assert result.shape == (10, 20)

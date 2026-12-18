@@ -7,7 +7,6 @@ All results written to run.results[key].
 """
 
 import numpy as np
-from scipy.ndimage import rotate
 from XSpect.analysis.registry import register_step, register_reduction
 
 
@@ -398,7 +397,9 @@ def subtract_polynomial_background(run, **kwargs):
     # A[r] = V^T diag(w_r) V ; b[r] = V^T diag(w_r) flat_r, batched over rows r.
     A = np.einsum("pk,pr,pl->rkl", V, w_full, V)  # (N_rows, order+1, order+1)
     b = np.einsum("pk,pr->rk", V, w_full * flat)  # (N_rows, order+1)
-    coeffs = np.linalg.solve(A, b)  # (N_rows, order+1)
+    # numpy >= 2 treats a 2-D right-hand side as a matrix, not a stack of vectors,
+    # so give it an explicit trailing axis
+    coeffs = np.linalg.solve(A, b[..., np.newaxis])[..., 0]  # (N_rows, order+1)
     baseline = (V @ coeffs.T)  # (n_pixels, N_rows)
 
     subtracted = flat - baseline
@@ -510,6 +511,9 @@ def rotate_detector(run, **kwargs):
     if data.ndim == 3 and axes == [0, 1]:
         axes = [1, 2]
 
+    # imported here, not at module level: scipy.ndimage costs ~0.45 s of every pipeline start-up
+    from scipy.ndimage import rotate
+
     reshape = kwargs.get("reshape", False)
     rotated = rotate(data, angle=angle, axes=axes, reshape=reshape)
     setattr(run, detector_key, rotated)
@@ -573,7 +577,12 @@ def separate_shots(run, **kwargs):
     if detector_key is None or len(filter_keys) < 2:
         return
 
-    detector = getattr(run, detector_key)
+    # Return quietly when the detector is not loaded, as union_shots does: the
+    # batched path pre-runs the pipeline on the parent run without detector data
+    # to derive the shared axes, and this step must not abort that pre-pass.
+    detector = getattr(run, detector_key, None)
+    if detector is None:
+        return
     include_mask = getattr(run, filter_keys[0]).astype(bool)
     exclude_mask = getattr(run, filter_keys[1]).astype(bool)
     separation_mask = include_mask & (~exclude_mask)
