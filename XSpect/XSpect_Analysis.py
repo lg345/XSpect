@@ -47,9 +47,34 @@ class _CachedBatch:
     """
 
     def __init__(self, attributes):
+        """
+        Store every entry of `attributes` as an instance attribute.
+
+        Nothing else is set: the object has exactly the keys of the dict, which
+        are the per-batch arrays and scalars `SpectroscopyAnalysis._batch_to_dict`
+        kept (for example `run_number`, `start_index`, `end_index`, `time_bins`
+        and the `<roi>_..._time_binned`, `_std` and `_bincount` results).
+
+        Parameters
+        ----------
+        attributes : dict
+            Attribute name to value, as stored in a run cache payload.
+        """
         self.__dict__.update(attributes)
 
     def __repr__(self):
+        """
+        Return a short description naming the run and shot range of the batch.
+
+        `run_number`, `start_index` and `end_index` are looked up with
+        `getattr(..., None)`, so a batch missing any of them still prints
+        without raising.
+
+        Returns
+        -------
+        str
+            For example `_CachedBatch(run_number=12, start_index=0, end_index=5000)`.
+        """
         return '_CachedBatch(run_number=%r, start_index=%r, end_index=%r)' % (
             getattr(self, 'run_number', None),
             getattr(self, 'start_index', None),
@@ -57,6 +82,28 @@ class _CachedBatch:
 
 
 class experiment:
+    """
+    An LCLS experiment and the location of its smalldata HDF5 files.
+
+    Constructing one calls `get_experiment_directory`, which probes the S3DF
+    and older LCLS paths in turn and raises if none of them exists and is
+    non-empty, so an instance always carries a usable `experiment_directory`.
+    `spectroscopy_run` builds its run file name,
+    `<experiment_directory>/<experiment_id>_RunNNNN.h5`, from these
+    attributes. Base class of `spectroscopy_experiment`.
+
+    Attributes
+    ----------
+    lcls_run : str or int
+        LCLS run period identifier, stored as given (for example 21). Not the
+        DAQ run number.
+    hutch : str
+        Hutch name, for example 'xcs'.
+    experiment_id : str
+        Experiment identifier, for example 'xcsl1004021'.
+    experiment_directory : str
+        First existing, non-empty smalldata directory found for the experiment.
+    """
     def __init__(self, lcls_run, hutch, experiment_id):
         """
         Initializes an experiment instance.
@@ -108,8 +155,30 @@ class spectroscopy_experiment(experiment):
     Trying to integrate methods that incorporate meta parameters of the experiment but did not follow through.
     """
     def __init__(self, *args, **kwargs):
+        """
+        Forward all arguments to `experiment.__init__`.
+
+        Sets the same attributes as the base class: `lcls_run`, `hutch`,
+        `experiment_id` and `experiment_directory`. Nothing spectroscopy-specific
+        is added until `add_detector` is called.
+        """
         super().__init__(*args, **kwargs)
     def add_detector(self, detector_name, detector_dimensions):
+        """
+        Record a detector name and its dimensions on the experiment.
+
+        Sets `detector_name` and `detector_dimensions` verbatim. Nothing else in
+        this module or in the controllers reads them; the detector keys actually
+        used are passed to `spectroscopy_run.load_run_keys` and
+        `load_run_key_delayed` directly.
+
+        Parameters
+        ----------
+        detector_name : str
+            Name of the detector.
+        detector_dimensions : tuple or list
+            Detector dimensions, stored as given.
+        """
         self.detector_name = detector_name
         self.detector_dimensions = detector_dimensions
 
@@ -191,6 +260,27 @@ class spectroscopy_run:
         self.run_shots={'Total':self.total_shots,'X-ray Total':xray_total,'Laser Total':laser_total}
         self.update_status('Obtained shot properties')
     def set_arbitrary_filter(self,key='arbitrary_filter'):
+        """
+        Load a per-shot 0/1 mask from the run file as `arbitrary_filter`.
+
+        Reads `fh[key][start_index:end_index]` from the run's HDF5 file. Unlike
+        `load_run_keys`, the `end_index=-1` default is not special-cased, so in
+        that case the last shot of the file is left out. The dataset is normally
+        the one written by `XESBatchAnalysisRotation.append_arbitrary_filtering`
+        (a float array with 1 at the shot indices listed in a zero-padded
+        `NNN_indices.txt` file for run NNN, 0 elsewhere), and that class's
+        `primary_analysis_static` ANDs it with the X-ray mask through
+        `union_shots(f, 'epix', ['xray', 'arbitrary_filter'], new_key=False)`,
+        which keeps only the surviving shots in `epix` itself.
+
+        As a side effect this sets `verbose` to False, silencing later status
+        printing for this run.
+
+        Parameters
+        ----------
+        key : str, optional
+            HDF5 dataset holding the mask (default 'arbitrary_filter').
+        """
         self.verbose=False
         with h5py.File(self.run_file, 'r') as fh:
             self.arbitrary_filter = fh[key][self.start_index:self.end_index]
@@ -344,6 +434,16 @@ class SpectroscopyAnalysis:
     A class to perform analysis on spectroscopy data.
     """
     def __init__(self):
+        """
+        Create an analysis helper; no attributes are set.
+
+        Every method takes the `spectroscopy_run` (or controller) it works on as
+        an argument, so instances carry no state of their own; the only
+        class-level data are the `_CACHE_*` constants used by the run cache. The
+        exception is `pixels_to_patch`, which `patch_pixels` and
+        `patch_pixels_1d` read from the instance and which the controllers
+        assign onto it before calling `patch_pixels`.
+        """
         pass
 
     # ------------------------------------------------------------------
@@ -955,6 +1055,20 @@ class SpectroscopyAnalysis:
         if not keys:
             return 0.0
         def roi_number(key):
+            """
+            Parse the ROI index out of an `epix_ROI_<n>_...` attribute name.
+
+            Parameters
+            ----------
+            key : str
+                Attribute name starting with 'epix_ROI_'.
+
+            Returns
+            -------
+            int
+                The digits between 'epix_ROI_' and the next underscore, or 0 when
+                they are not a number, so `min()` over mixed names still works.
+            """
             number = key[len('epix_ROI_'):].split('_')[0]
             return int(number) if number.isdigit() else 0
         first = min(roi_number(key) for key in keys)
@@ -1494,6 +1608,36 @@ class SpectroscopyAnalysis:
         
     
     def reduce_detector_shots(self, run, detector_key,reduction_function=np.sum,  purge=True,new_key=False):
+        """
+        Collapse the shot axis of a detector stack with a reduction function.
+
+        Applies `reduction_function(detector, axis=0)` to `run.<detector_key>`,
+        turning a (shots, rows, cols) stack into one image, or a (shots, pixels)
+        array into one spectrum. `primary_analysis_static` uses it to sum every
+        shot of a static XES run.
+
+        Parameters
+        ----------
+        run : spectroscopy_run
+            The spectroscopy run instance.
+        detector_key : str
+            Attribute holding the per-shot detector data.
+        reduction_function : callable, optional
+            NumPy-style reducer accepting `axis=0` (default np.sum).
+        purge : bool, optional
+            Set `run.<detector_key>` to None afterwards to free memory
+            (default True).
+        new_key : bool, optional
+            Store the result as `<detector_key>_summed` instead of overwriting
+            `<detector_key>` (default False).
+
+        Notes
+        -----
+        With the defaults `new_key=False, purge=True` the result is written to
+        `<detector_key>` and then immediately replaced by None, so nothing
+        survives. Callers that reduce in place must pass `purge=False`, as the
+        controller does.
+        """
         detector = getattr(run, detector_key)
         reduced_data=reduction_function(detector,axis=0)
         run.update_status(f"Reduced detector by shots: {detector_key} with number of shots: {np.shape(detector)}")
@@ -1507,6 +1651,37 @@ class SpectroscopyAnalysis:
             run.update_status(f"Purged key to save room: {detector_key}")
 
     def apply_roi(self, run, detector_key, shot_range = [0, None], rois = [[0, None]], combine = True):
+        """
+        Cut pixel-column ROIs out of a detector stack into `<detector_key>_ROI_<n>`.
+
+        ROIs are [start, stop) ranges along the last axis of `run.<detector_key>`.
+        With `combine=True` every range is OR'd into one boolean column mask and
+        the selected columns are stored together, side by side, as
+        `<detector_key>_ROI_1`; `shot_range` is honored only for 3D data. With
+        `combine=False` each ROI is stored separately as `<detector_key>_ROI_1`,
+        `_ROI_2`, ... in list order, which requires 3D (shots, rows, cols) data.
+        The source key is left in place; the controller calls this on the `epix`
+        stack right after `load_run_key_delayed`.
+
+        Parameters
+        ----------
+        run : spectroscopy_run
+            The spectroscopy run instance.
+        detector_key : str
+            Attribute holding the detector data, for example 'epix'.
+        shot_range : list, optional
+            [first, stop) shots to keep (default [0, None], all shots).
+        rois : list of lists, optional
+            Column ranges [start, stop) (default [[0, None]], the full width).
+        combine : bool, optional
+            Merge the ROIs into a single key (default True).
+
+        Notes
+        -----
+        When `combine=False` and an ROI ends in None, that list entry is
+        overwritten in place with `detector.shape[1] - 1` after slicing, so the
+        caller's `rois` list is mutated.
+        """
         detector = getattr(run, detector_key)
         if combine:
             
@@ -1832,6 +2007,18 @@ class SpectroscopyAnalysis:
         data = getattr(run, detector_key)
 
         def get_neighbor_values(data, pixel, patch_range, axis):
+            """
+            Slice the pixels within `patch_range` of `pixel` along `axis`.
+
+            The window [pixel - patch_range, pixel + patch_range] is clipped to the
+            array bounds, so it is shorter near an edge, and it includes the pixel
+            being patched. Every other axis is kept whole.
+
+            Returns
+            -------
+            ndarray
+                View of `data` restricted to the window along `axis`.
+            """
             axis_slice = [slice(None)] * data.ndim
             start_index = max(pixel - patch_range, 0)
             end_index = min(pixel + patch_range + 1, data.shape[axis])
@@ -1839,12 +2026,39 @@ class SpectroscopyAnalysis:
             return data[tuple(axis_slice)]
 
         def patch_value_average(data, pixel, patch_range, axis):
+            """
+            Replacement value for `pixel`: the mean of its neighbor window.
+
+            Averages `get_neighbor_values` over the patched axis, so the bad pixel's
+            own value is part of the mean. Returns an array shaped like `data` with
+            `axis` removed, for example one value per shot for a (shots, pixels)
+            stack.
+            """
             neighbor_values = get_neighbor_values(data, pixel, patch_range, axis)
             neighbor_values = np.moveaxis(neighbor_values, axis, 0)
             new_val = np.mean(neighbor_values, axis=0)
             return new_val
 
         def patch_value_polynomial(data, pixel, patch_range, poly_range, deg, axis):
+            """
+            Replacement value for `pixel` from a weighted polynomial fit of neighbors.
+
+            Fits a degree-`deg` polynomial over the window
+            pixel +/- (patch_range + poly_range) and evaluates it at `pixel`. The
+            patched axis is moved to the front and one `np.polyfit` call is made per
+            index along the next axis (one per shot for (shots, pixels) data with
+            `axis=1`); for a 3D stack each call fits all remaining columns at once.
+            The outermost `patch_range` points on each side carry weight 1 while the
+            central `2*poly_range + 1` points, `pixel` included, are down-weighted to
+            0.001, so the fit is set by the flanks. The x grid is not clipped to the
+            array, so a pixel closer than `patch_range + poly_range` to an edge makes
+            `np.polyfit` raise on mismatched lengths.
+
+            Returns
+            -------
+            ndarray
+                Fitted values, shaped like `data` with `axis` removed.
+            """
             patch_x = np.arange(pixel - patch_range - poly_range, pixel + patch_range + poly_range + 1)
             patch_range_weights = np.ones(len(patch_x))
             patch_range_weights[patch_range:-patch_range] = 0.001
@@ -1860,6 +2074,25 @@ class SpectroscopyAnalysis:
             return np.array(new_vals)
 
         def patch_value_interpolate(data, pixel, patch_range, poly_range, axis):
+            """
+            Replacement value for `pixel` from a quadratic spline through its neighbors.
+
+            Builds `scipy.interpolate.interp1d(kind='quadratic')` over the window
+            pixel +/- (patch_range + poly_range), one per index along the axis that
+            follows the patched axis once that is moved to the front, and evaluates
+            it at `pixel`. Because `pixel` is itself one of the nodes, the
+            interpolant reproduces its existing value there (to floating-point
+            precision), so this mode does not in practice alter the data. It only
+            works when each such slice is 1D, i.e. for 2D `data`: on a 3D stack
+            `interp1d` interpolates along the last axis of the slice and raises
+            `ValueError` on the length mismatch. Like the polynomial mode, the x grid
+            is not clipped, so pixels near an edge raise on mismatched lengths.
+
+            Returns
+            -------
+            ndarray
+                Interpolated values, shaped like `data` with `axis` removed.
+            """
             patch_x = np.arange(pixel - patch_range - poly_range, pixel + patch_range + poly_range + 1)
             neighbor_values = get_neighbor_values(data, pixel, patch_range + poly_range, axis)
             neighbor_values = np.moveaxis(neighbor_values, axis, 0)
@@ -1959,14 +2192,61 @@ class _AttrBag:
     so nothing is lost.
     """
     def __init__(self, parent):
+        """
+        Wrap `parent` so status messages can be forwarded to it.
+
+        Sets `_parent` to the shadowed analysis object. Every other attribute is
+        whatever `combine_runs` later sets on the bag through `setattr`.
+        """
         self._parent = parent
 
     def update_status(self, update):
+        """
+        Forward a status message to the shadowed object's `update_status`.
+
+        Parameters
+        ----------
+        update : str
+            The status message.
+        """
         self._parent.update_status(update)
 
 
 class XESAnalysis(SpectroscopyAnalysis):
+    """
+    X-ray emission spectroscopy (XES) steps on top of `SpectroscopyAnalysis`.
+
+    Adds what an XES run needs beyond the generic filtering and binning: area
+    normalization of binned spectra (`normalize_xes`), a von Hamos energy axis
+    from the pixel geometry (`make_energy_axis`), binning onto an arbitrary
+    scan variable (`reduce_det_scanvar`), and the aggregation of shot batches
+    into run-level results with pooled errors (`pool_batch_statistics`,
+    `combine_runs`, `combine_runs_cumulative`, `combine_scanvar_batches`,
+    `combine_rixs_batches`, `merge_run_caches`). The RIXS controllers also
+    run their per-batch pass through this class. Controllers create a fresh
+    instance per shot batch; post-processing and visualization also
+    instantiate it directly.
+
+    Attributes
+    ----------
+    xes_line : str
+        Emission line label used as the default energy-axis name, so
+        `make_energy_axis` stores `<xes_line>_energy` on the run when no
+        `name` is passed (default 'kbeta').
+    """
     def __init__(self,xes_line='kbeta'):
+        """
+        Create an XES analysis helper.
+
+        Sets `xes_line`, the only state the instance carries. `make_energy_axis`
+        uses it as the default attribute prefix, storing `<xes_line>_energy` on
+        the run when no `name` is given.
+
+        Parameters
+        ----------
+        xes_line : str, optional
+            Emission line label (default 'kbeta').
+        """
         self.xes_line=xes_line
         pass
     def normalize_xes(self,run,detector_key,pixel_range=[0,-1]):
@@ -2285,6 +2565,26 @@ class XESAnalysis(SpectroscopyAnalysis):
                 off_dof = np.nansum(dof_per_bin)
 
                 def pool_over_bins(std):
+                    """
+                    Pool a per-bin laser-off spread over all delay bins into one spectrum.
+
+                    Weights each bin's variance by its degrees of freedom (`bincount - 1`,
+                    zero for bins with fewer than two shots; `dof_per_bin` and `off_dof` come
+                    from the enclosing scope), sums over the delay axis and divides by the
+                    total degrees of freedom. NaN spreads contribute nothing.
+
+                    Parameters
+                    ----------
+                    std : ndarray or None
+                        (bins, pixels) per-shot spread, `off['std']` or `off['norm_std']`.
+
+                    Returns
+                    -------
+                    ndarray or None
+                        (pixels,) pooled per-shot spread, or None if `std` is None or no bin
+                        holds two shots; the caller then substitutes an all-NaN spread for
+                        `std` and omits `norm_std`.
+                    """
                     if std is None or off_dof <= 0:
                         return None
                     var = np.nansum(np.nan_to_num(std**2, nan=0.0) * dof_per_bin[:, np.newaxis], axis = 0)
@@ -2791,7 +3091,27 @@ class XESAnalysis(SpectroscopyAnalysis):
         return analysis_object
 
 class XASAnalysis(SpectroscopyAnalysis):
+    """
+    X-ray absorption spectroscopy (XAS) steps on top of `SpectroscopyAnalysis`.
+
+    Works on per-shot scalar signals (a fluorescence or transmission detector
+    already reduced to one number per shot) rather than image stacks. Adds
+    incident-energy binning (`energy_binning`, which sets `energy_bins` and
+    `energy_bin_indices` on the run), construction and pruning of the energy
+    grid (`make_energy_axis`, `trim_energy`), and reductions by energy
+    (`reduce_detector_energy`), by time (`reduce_detector_temporal`, a 1D
+    override of the base-class method) and by both
+    (`reduce_detector_energy_temporal`). The XAS controllers create one per
+    shot batch; the RIXS controllers borrow `energy_binning` from it.
+
+    The class has no attributes of its own.
+    """
     def __init__(self):
+        """
+        Create an XAS analysis helper; no attributes are set.
+
+        All state lives on the `spectroscopy_run` passed to each method.
+        """
         pass;
     def trim_energy(self,run,threshold=120):
         """
@@ -3003,18 +3323,85 @@ class XASAnalysis(SpectroscopyAnalysis):
         run.update_status('Generated energy bins.')
 
 class vonHamos:
+    """
+    d-spacings, Bragg angles and the energy axis of a von Hamos spectrometer.
+
+    Stateless: every method is a pure function of its arguments. Lattice
+    constants and d-spacings are in Angstrom, Bragg angles in degrees,
+    energies in eV (through hc = 12398.419 eV*Angstrom) and distances in mm.
+    Only Si, Ge and LiNbO3 have tabulated lattice constants.
+    `BatchAnalysis._crystal_geometry` uses `dspacing` to turn a `crystal_dict`
+    entry ({'crystal', 'h', 'k', 'l', 'radius', 'detector_distance'}) into the
+    d-spacing fed to `XESAnalysis.make_energy_axis`, and
+    `SpectrumDerivativeAnalyzer` inherits the rest for its calibration.
+    """
     def __init__(self):
+        """Create a geometry helper; no attributes are set."""
         pass
 
     def dspacing_cubic(self, a, h, k, l):
+        """
+        d-spacing of the (h k l) planes of a cubic lattice.
+
+        Evaluates d = a / sqrt(h^2 + k^2 + l^2).
+
+        Parameters
+        ----------
+        a : float
+            Lattice constant, in Angstrom.
+        h, k, l : int
+            Miller indices.
+
+        Returns
+        -------
+        float
+            Interplanar spacing in the units of `a`.
+        """
         d = a/(np.sqrt(h**2 + k**2 + l**2))
         return d
 
     def dspacing_hexagonal(self, a, c, h, k, l):
+        """
+        d-spacing of the (h k l) planes of a hexagonal lattice.
+
+        Evaluates 1/d^2 = (4/3) (h^2 + hk + k^2) / a^2 + l^2 / c^2.
+
+        Parameters
+        ----------
+        a, c : float
+            Lattice constants, in Angstrom.
+        h, k, l : int
+            Miller indices.
+
+        Returns
+        -------
+        float
+            Interplanar spacing in the units of `a` and `c`.
+        """
         d = np.sqrt(1/((4/3)*((h**2 + h*k + k**2)/(a**2)) + (l**2)/(c**2)))
         return d
                
     def dspacing(self, crystal, h, k, l):
+        """
+        d-spacing of the (h k l) reflection of a named analyzer crystal.
+
+        Uses built-in lattice constants: Si a = 5.430986 A and Ge a = 5.65774 A
+        through `dspacing_cubic`; LiNbO3 a = 5.148 A, c = 13.863 A through
+        `dspacing_hexagonal`. Any other name raises `UnboundLocalError`, since
+        `d` is never assigned.
+
+        Parameters
+        ----------
+        crystal : {'Si', 'Ge', 'LiNbO3'}
+            Crystal name.
+        h, k, l : int
+            Miller indices of the reflection.
+
+        Returns
+        -------
+        float
+            d-spacing in Angstrom.
+        """
         if crystal == 'Si':
             a = 5.430986 # Angstrom
             d = self.dspacing_cubic(a, h, k, l)
@@ -3028,16 +3415,80 @@ class vonHamos:
         return d
 
     def bragg2eV(self, bragg_angle, dspacing):
+        """
+        Photon energy diffracted at a Bragg angle: E = hc / (2 d sin(theta)).
+
+        Parameters
+        ----------
+        bragg_angle : float or array
+            Bragg angle theta in degrees.
+        dspacing : float
+            Crystal d-spacing in Angstrom.
+
+        Returns
+        -------
+        float or array
+            Energy in eV, with hc = 12398.419 eV*Angstrom.
+        """
         conversion_factor = 12398.419 # eV - Angstrom
         energy = conversion_factor/(2*dspacing*np.sin(np.deg2rad(bragg_angle))) # eV
         return energy
 
     def eV2bragg(self, energy, dspacing):
+        """
+        Bragg angle that diffracts a photon energy: theta = arcsin(hc / (2 d E)).
+
+        Parameters
+        ----------
+        energy : float or array
+            Photon energy in eV.
+        dspacing : float
+            Crystal d-spacing in Angstrom.
+
+        Returns
+        -------
+        float or array
+            Bragg angle in degrees, with hc = 12398.419 eV*Angstrom. NaN where
+            hc / (2 d E) exceeds 1, i.e. the energy is below the backscattering
+            limit of the reflection.
+        """
         conversion_factor = 12398.419 # eV - Angstrom
         bragg_angle = np.rad2deg(np.arcsin(conversion_factor/(energy*2*dspacing)))
         return bragg_angle
 
     def vH_energy_axis(self, avg_detector_distance, spectrum_length, crystal, h, k, l, crystal_radius, pixel_width = 0.05):
+        """
+        Energy of each detector pixel for a von Hamos geometry.
+
+        Pixel i sits at `d_rel = i*pixel_width - (spectrum_length-1)*pixel_width/2`,
+        in mm from the detector center. Its Bragg angle is
+        `arctan(2*crystal_radius / (d_rel + avg_detector_distance))` and its energy
+        hc / (2 d sin(theta)) with the d-spacing from `dspacing`.
+        `SpectrumDerivativeAnalyzer.correct_energy_to_ref` calls this with twice
+        its corrected distance. (`XESAnalysis.make_energy_axis`, which the
+        controllers use, is a separate implementation of the same geometry that
+        takes the d-spacing directly.)
+
+        Parameters
+        ----------
+        avg_detector_distance : float
+            Distance added to every pixel's `d_rel` before the arctan, in mm.
+        spectrum_length : int
+            Number of pixels along the dispersive axis.
+        crystal : {'Si', 'Ge', 'LiNbO3'}
+            Analyzer crystal, passed to `dspacing`.
+        h, k, l : int
+            Miller indices of the reflection.
+        crystal_radius : float
+            Crystal bending radius in mm; the formula uses `2*crystal_radius`.
+        pixel_width : float, optional
+            Pixel pitch in mm (default 0.05, the ePix pitch).
+
+        Returns
+        -------
+        ndarray
+            Energy in eV per pixel, shape (spectrum_length,).
+        """
         conversion_factor = 12398.419 # eV - Angstrom
         n_pix = np.arange(spectrum_length) # pixel index
         d_rel = n_pix*pixel_width - (np.max(n_pix*pixel_width) - np.min(n_pix*pixel_width))/2 # relative distance from center of detector
@@ -3046,6 +3497,74 @@ class vonHamos:
         return energy
 
 class SpectrumDerivativeAnalyzer(vonHamos):
+    """
+    Interactive derivative zero-crossing finder for von Hamos energy calibration.
+
+    Given a crystal description and a 1D emission spectrum (one value per
+    pixel), builds the pixel energy axis from the geometry, plots the
+    spectrum and lets the user drag-select a region. For the selection it
+    Savitzky-Golay smooths the data, takes the numerical derivative with
+    respect to energy and linearly interpolates the first sign change of that
+    derivative, i.e. an extremum of the smoothed spectrum. When a reference
+    energy is given, `correct_energy_to_ref` then solves for the detector
+    distance that moves the extremum onto the reference and rebuilds the
+    energy axis with it. XSpect_FeFoil.ipynb uses it with Fe foil K-alpha1
+    and K-beta1,3 lines to calibrate `crystal_dict['detector_distance']` for
+    each ROI. Call `show()` to display the results widget and the figure.
+
+    The energy axis is hc / (2 d sin(arctan(2 R / (d_rel + 2 D)))) with
+    hc = 12398 eV*Angstrom, D = `xtal_dict['detector_distance']` and R the
+    bending radius, both in mm. `ref_energy` is needed in practice: `on_select`
+    calls `correct_energy_to_ref(self.ref_energy)` whenever a zero crossing is
+    found, which fails on None, and `display_info` prints the corrected
+    distance.
+
+    Parameters
+    ----------
+    xtal_dict : dict
+        Keys 'crystal' ('Si', 'Ge' or 'LiNbO3'), 'h', 'k', 'l', 'radius' (mm)
+        and 'detector_distance' (mm), the same entry `BatchAnalysis.crystal_dict`
+        takes.
+    y_data : ndarray
+        Spectrum intensity per pixel. Must be a NumPy array, since
+        `y_data.shape[0]` sets the number of pixels before any conversion.
+    smooth_window : int, optional
+        Savitzky-Golay window length (default 11). Selections with fewer
+        points than this are differentiated without smoothing.
+    poly_order : int, optional
+        Savitzky-Golay polynomial order (default 3).
+    ref_energy : float, optional
+        Known line energy in eV to calibrate against.
+
+    Attributes
+    ----------
+    crystal, h, k, l
+        Crystal name and reflection from `xtal_dict`.
+    d_space : float
+        d-spacing in Angstrom from `dspacing`.
+    crystal_radius : float
+        Bending radius in mm.
+    d_rel : ndarray
+        Pixel positions in mm relative to the detector center (0.05 mm pitch).
+    x_data, y_data : ndarray
+        Energy axis in eV from the uncorrected geometry, and the spectrum.
+    smooth_window, poly_order, ref_energy
+        As passed in.
+    x_min, x_max : float or None
+        Selected energy region.
+    x_selected, y_selected, derivative : ndarray
+        Data inside the selection and its (smoothed) derivative.
+    zero_crossing, zero_crossing_y : float or None
+        Energy of the first derivative sign change and the cubic-interpolated
+        intensity there.
+    zero_crossing_indx, corrected_distance, corrected_energy_axis
+        Set by `correct_energy_to_ref`: nearest pixel to the zero crossing,
+        the detector distance in mm (same convention as
+        `xtal_dict['detector_distance']`) and the energy axis rebuilt with it.
+    fig, ax1, ax2, span, info_output
+        Matplotlib figure, spectrum and derivative axes, the `SpanSelector`
+        and the ipywidgets `Output` holding the results text.
+    """
     def __init__(self, xtal_dict, y_data, smooth_window=11, poly_order=3, ref_energy = None):
         """
         Interactive spectrum analyzer for finding derivative zero crossings.
@@ -3252,6 +3771,41 @@ class SpectrumDerivativeAnalyzer(vonHamos):
             print("="*50)
 
     def correct_energy_to_ref(self, reference_energy):
+        """
+        Find the detector distance that moves the zero crossing to a reference energy.
+
+        Takes the pixel of `x_data` nearest `zero_crossing` (stored as
+        `zero_crossing_indx`), computes the Bragg angle of `reference_energy`
+        from `d_space`, and inverts the geometry used in `__init__`,
+        tan(theta) = 2 R / (d_rel + 2 D), for the distance D:
+
+            D = R / tan(theta_ref) - d_rel[pixel] / 2
+
+        D is in mm, in the same convention as `xtal_dict['detector_distance']`,
+        so it can replace that entry in `BatchAnalysis.crystal_dict`. The energy
+        axis is then rebuilt as `vH_energy_axis(2*D, ...)` at the 0.05 mm pixel
+        pitch. Both results are also stored as `corrected_distance` and
+        `corrected_energy_axis`. `on_select` calls this after every selection
+        that yields a zero crossing.
+
+        Parameters
+        ----------
+        reference_energy : float
+            Known energy of the selected feature, in eV. Must not be None.
+
+        Returns
+        -------
+        tuple of (float, ndarray)
+            Corrected detector distance in mm and the corrected energy axis in
+            eV, one value per pixel of `y_data`.
+
+        Notes
+        -----
+        This method uses hc = 12398 eV*Angstrom while `vH_energy_axis` uses
+        12398.419, so on the returned axis the zero-crossing pixel reads
+        `reference_energy * 12398.419/12398`, about 0.2 eV above the reference
+        at Fe K-alpha, in addition to the rounding to the nearest pixel.
+        """
         self.zero_crossing_indx = np.argmin(np.abs(self.x_data - self.zero_crossing))
         # conversion_factor = 12398.419 # eV - Angstrom
         conversion_factor = 12398 # eV - Angstrom

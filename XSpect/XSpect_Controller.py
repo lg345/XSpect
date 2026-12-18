@@ -23,7 +23,78 @@ import pickle
 
 
 class BatchAnalysis:
+    """
+    Base controller that drives a primary analysis over a list of runs.
+
+    Holds the analysis configuration (keys to load, ROIs, ADU cutoff, time and
+    crystal settings), the run numbers to process, a timestamped status log and
+    the per-run or per-shot-batch results in `analyzed_runs`. Subclasses
+    implement `primary_analysis(experiment, run, ...)`, which builds a
+    `spectroscopy_run`, reduces it and returns it. Runs can be processed one at
+    a time (`primary_analysis_loop`), one run per worker
+    (`primary_analysis_parallel_loop`) or in shot batches of `increment` shots
+    (`primary_analysis_parallel_range`), optionally with a per-run result cache
+    (`primary_analysis_cached`).
+
+    Hooks for subclasses: `_prepare_runs` derives anything every shot batch of
+    a run must share before the workers are forked, and `combine_analyzed_runs`
+    chooses how the batches are aggregated (by default
+    `XESAnalysis.combine_runs`, which sums the time-binned XES spectra of all
+    batches and forms the normalized laser-on minus laser-off difference).
+    """
     def __init__(self, verbose=False):
+        """
+        Set the default analysis configuration and empty result containers.
+
+        Parameters
+        ----------
+        verbose : bool, optional
+            Stored as `self.verbose`; when True every `update_status` message is
+            printed as it is logged (default False).
+
+        Notes
+        -----
+        Attributes set here, grouped by purpose.
+
+        Bookkeeping: `verbose`, `status` and `status_datetime` (the latter two are
+        parallel lists filled by `update_status`), `runs` (run numbers to
+        process), `run_shots` (run number to total shots, filled by
+        `parse_run_shots`), `run_shot_ranges` (filled by `break_into_shot_ranges`),
+        `analyzed_runs` (results) and `filters` (shot filters added with
+        `add_filter`).
+
+        HDF5 keys: `keys` and `friendly_names` (per-shot keys loaded with
+        `load_run_keys`, set through `set_key_aliases`), `key_epix` and
+        `friendly_name_epix` (the detector image stack, loaded separately; defaults
+        ['epix_2/ROI_0_area'] and ['epix']), `lxt_key` ('lxt_ttc'), `import_roi`
+        (column ROIs applied while loading, None) and `keys_to_save` (run-object
+        attributes kept when a run is purged with `purge_all_keys`: 'start_index',
+        'end_index', 'run_file', 'run_number', 'verbose', 'status',
+        'status_datetime', 'epix_ROI_1_summed', 'epix_summed', 'run_shots' and
+        'total_shots'; several primary analyses extend this list in place).
+
+        Detector reduction: `rois` ([[0, None]], column ranges), `combine_rois`
+        (True), `adu_cutoff` (3.0 ADU; a [low, high] list is also accepted),
+        `angle` (0.0 degrees, or one angle per ROI), `transpose` (False),
+        `patch_mode` ('average'), `start_index` (0) and `end_index` (None, whole
+        run), `use_droplets` (False), `arbitrary_filter` (False), `hitfind` (False)
+        and `scattering` (False normalizes on the ipm key, True on the summed
+        epix10k2M azimuthal average).
+
+        Time axis: `mintime`, `maxtime`, `numpoints`, `time_step` and `time_bins`,
+        all None; `_resolve_time_bins` builds `time_bins` (picoseconds) from the
+        others when it is not given directly.
+
+        Von Hamos geometry defaults for the XES energy axis: `xes_line` ('kbeta'),
+        `crystal_detector_distance` (50.6 mm), `crystal_d_space` (0.895 Angstrom)
+        and `crystal_radius` (250 mm).
+
+        Run cache: `cache_dir` ('XSpect_processed'), `cache_results` (True),
+        `cache_omit_derivable` (True, leaves the per-batch `_reduced_err` arrays
+        out of the cache), `increment` and `cache_method` (None until a batch
+        driver records them) and `sample` (optional label written into each run
+        cache).
+        """
         self.verbose = verbose
         self.status = []
         self.status_datetime = []
@@ -82,6 +153,17 @@ class BatchAnalysis:
         self.sample=None
 
     def aggregate_statistics(self):
+        """
+        Total the per-batch shot counts of `analyzed_runs` by run number.
+
+        Sums every entry of each result's `run_shots` dict ('Total', 'X-ray Total'
+        and 'Laser Total' from `get_run_shot_properties`, plus 'XES_Hits' when hit
+        finding ran) over all results that share a `run_number`, so the shot
+        batches of one run add up to run totals. Adds 'Percent_XES_Hits' =
+        XES_Hits / Total * 100 to each run (0 when no hits were recorded). Stores
+        the result as `self.run_statistics`, a dict mapping run number to a dict
+        of counters; nothing is returned.
+        """
         aggregated_stats = defaultdict(lambda: defaultdict(int))
         
         for run in self.analyzed_runs:
@@ -102,6 +184,14 @@ class BatchAnalysis:
         setattr(self, 'run_statistics', dict(aggregated_stats))
 
     def print_run_statistics(self):
+        """
+        Print the per-run counts collected by `aggregate_statistics`.
+
+        Reads `self.run_statistics`, so `aggregate_statistics` must have been
+        called first. Each run is printed as a header line followed by one indented
+        line per counter; 'Percent_XES_Hits' is formatted with two decimals and a
+        percent sign.
+        """
         for run_number, stats in self.run_statistics.items():
             print(f"Run Number: {run_number}")
             for key, value in stats.items():
@@ -112,12 +202,41 @@ class BatchAnalysis:
             print()  # Add a newline for better readability
             
     def update_status(self, update):
+        """
+        Append a message to the status log, with a timestamp.
+
+        Parameters
+        ----------
+        update : str
+            Message appended to `self.status`. The current local time, formatted
+            '%Y-%m-%d %H:%M:%S', is appended to `self.status_datetime` alongside
+            it. The message is also printed when `self.verbose` is True.
+        """
         self.status.append(update)
         self.status_datetime.append(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
         if self.verbose:
             print(update)
 
     def run_parser(self, run_array):
+        """
+        Expand run range strings into the list of run numbers to analyze.
+
+        Parameters
+        ----------
+        run_array : list of str
+            Strings such as ['162-181 183-190', '193']. They are joined with spaces
+            and split on whitespace; a token 'a-b' expands to the inclusive range
+            a..b and any other token must parse as an integer.
+
+        Raises
+        ------
+        ValueError
+            If a token is neither an integer nor an 'a-b' range.
+
+        Notes
+        -----
+        Replaces `self.runs` with the parsed list; it does not append to it.
+        """
         self.update_status("Parsing run array.")
         run_string = ' '.join(run_array)
         runs = []
@@ -134,6 +253,34 @@ class BatchAnalysis:
         self.runs = runs
 
     def add_filter(self, shot_type, filter_key, threshold):
+        """
+        Register a per-shot threshold filter for the primary analysis.
+
+        Parameters
+        ----------
+        shot_type : {'xray', 'laser', 'simultaneous'}
+            Shot mask the filter narrows: all X-ray shots, all laser shots, or
+            shots with both.
+        filter_key : str
+            Friendly name of the per-shot key compared against the threshold, for
+            example 'ipm' or 'time_tool_ampl'.
+        threshold : float or tuple of float
+            A single value keeps shots where the key exceeds it; a (low, high) pair
+            keeps shots strictly inside the range. Shots where the key is NaN are
+            always dropped.
+
+        Raises
+        ------
+        ValueError
+            If `shot_type` is not one of the three allowed values.
+
+        Notes
+        -----
+        Appends {'FilterType', 'FilterKey', 'FilterThreshold'} to `self.filters`.
+        The filters are applied by `SpectroscopyAnalysis.filter_shots` inside each
+        primary analysis after the keys are loaded. Several primary analyses also
+        append their own 'delays' range filters to this list on every call.
+        """
         self.update_status(f"Adding filter: Shot Type={shot_type}, Filter Key={filter_key}, Threshold={threshold}")
         if shot_type not in ['xray', 'laser', 'simultaneous']:
             raise ValueError('Only options for shot type are xray, laser, or simultaneous.')
@@ -141,6 +288,31 @@ class BatchAnalysis:
 
     def set_key_aliases(self, keys=['tt/ttCorr', 'epics/lxt_ttc', 'enc/lasDelay', 'ipm4/sum', 'tt/AMPL', 'epix_2/ROI_0_area'],
                         names=['time_tool_correction', 'lxt_ttc', 'encoder', 'ipm', 'time_tool_ampl', 'epix']):
+        """
+        Name the per-shot HDF5 keys to load and the attribute names they get.
+
+        Parameters
+        ----------
+        keys : list of str, optional
+            Dataset paths in the smalldata file, loaded with `load_run_keys`. The
+            default is ['tt/ttCorr', 'epics/lxt_ttc', 'enc/lasDelay', 'ipm4/sum',
+            'tt/AMPL', 'epix_2/ROI_0_area'].
+        names : list of str, optional
+            Attribute names set on the run object, one per key. The default is
+            ['time_tool_correction', 'lxt_ttc', 'encoder', 'ipm', 'time_tool_ampl',
+            'epix']. Some names are read by later steps: 'lxt_ttc', 'encoder' and
+            'time_tool_correction' build the delay axis, 'ipm' is the normalization
+            channel, and 'energy' and 'energy_E_setpoint' drive the XAS and RIXS
+            energy binning.
+
+        Notes
+        -----
+        Sets `self.keys` and `self.friendly_names`, and resets
+        `self.friendly_name_epix` to ['epix']. Warns when 'epix' is among the
+        names: the image stack should be named through `key_epix` and
+        `friendly_name_epix` instead, which the analyses load separately to limit
+        memory use.
+        """
         self.update_status("Setting key aliases.")
         if 'epix' in names:
             warnings.warn('If you plan on using delayed key loading for the epix then please define key_epix and friendly_name_epix. And do not load it here for risk of OOM')
@@ -149,6 +321,25 @@ class BatchAnalysis:
         self.friendly_names = names
 
     def primary_analysis_loop(self, experiment, verbose=False):
+        """
+        Run `primary_analysis` on every run in `self.runs`, one after another.
+
+        Parameters
+        ----------
+        experiment : spectroscopy_experiment
+            Experiment whose run files are analyzed.
+        verbose : bool, optional
+            Passed to `primary_analysis` (default False).
+
+        Notes
+        -----
+        Stores the returned run objects in `self.analyzed_runs`, in the order of
+        `self.runs`. Each run is processed in a single call in this process (no
+        Pool); subclasses that take shot indices fall back to the controller's
+        `start_index` and `end_index`. `_prepare_runs` is not called, nothing is
+        combined or cached, and an exception raised by `primary_analysis`
+        propagates. An `XESAnalysis` instance is created but not used.
+        """
         analysis = XESAnalysis()
         self.update_status(f"Starting primary analysis loop with experiment={experiment}, verbose={verbose}.")
         analyzed_runs = []
@@ -158,6 +349,29 @@ class BatchAnalysis:
         self.update_status("Primary analysis loop completed.")
 
     def primary_analysis_parallel_loop(self, cores, experiment, verbose=False):
+        """
+        Run `primary_analysis` on each run in its own worker process.
+
+        Parameters
+        ----------
+        cores : int
+            Number of processes in the multiprocessing Pool.
+        experiment : spectroscopy_experiment
+            Experiment whose run files are analyzed.
+        verbose : bool, optional
+            Passed to `primary_analysis` (default False).
+
+        Notes
+        -----
+        Calls `_prepare_runs` first, so axes derived on this object (time bins,
+        scan or energy setpoints) are pickled into every worker. The runs are
+        dispatched with `Pool.imap` through `_primary_analysis_for_run`, shown with
+        a tqdm bar, and the results are sorted by (run_number, end_index) into
+        `self.analyzed_runs`. If `self.energy_bins` is unset or None and the first
+        result carries `energy_bins`, that axis is copied onto this object, since
+        attributes set inside a worker never reach it. There is no per-task
+        timeout, a worker exception propagates, and nothing is combined or cached.
+        """
         self.update_status(f"Starting parallel analysis loop with cores={cores}, experiment={experiment}, verbose={verbose}.")
         # Axes derived inside the workers never reach this object, so build them here first
         self._prepare_runs(experiment, verbose)
@@ -182,6 +396,18 @@ class BatchAnalysis:
         
 
     def primary_analysis(self):
+        """
+        Placeholder; subclasses must implement the per-run analysis.
+
+        Raises
+        ------
+        AttributeError
+            When called without arguments. The placeholder takes no parameters, so
+            the drivers' call `primary_analysis(experiment, run, verbose)` on a
+            class that has not overridden it raises TypeError instead. Concrete
+            controllers define `primary_analysis(experiment, run, verbose=False,
+            ...)`, which builds a `spectroscopy_run`, reduces it and returns it.
+        """
         raise AttributeError('The primary_analysis must be implemented by the child classes.')
 
     def _resolve_time_bins(self):
@@ -222,6 +448,37 @@ class BatchAnalysis:
         return d_space, entry['radius'], entry['detector_distance']
 
     def primary_analysis_range(self, experiment, run, shot_ranges, verbose=False, method=None):
+        """
+        Analyze one inclusive shot range of a run, trapping any exception.
+
+        This is the task that `primary_analysis_parallel_range` submits to the
+        Pool, one per entry of `run_shot_ranges`.
+
+        Parameters
+        ----------
+        experiment : spectroscopy_experiment
+            Experiment whose run file is analyzed.
+        run : int
+            Run number.
+        shot_ranges : tuple of int
+            (first, last) shot indices, both inclusive, as produced by
+            `break_into_shot_ranges`. The analysis is called with
+            start_index=first and end_index=last + 1, because `spectroscopy_run`
+            slices [start_index:end_index).
+        verbose : bool, optional
+            Passed through (default False).
+        method : callable, optional
+            Per-batch analysis to call instead of `self.primary_analysis`, for
+            example `primary_analysis_static`. It is called with the keyword
+            arguments run, experiment, start_index, end_index and verbose.
+
+        Returns
+        -------
+        spectroscopy_run or dict
+            The analyzed batch, or {'error': str(exception), 'run': run,
+            'shot_ranges': shot_ranges} if anything raised. The caller logs such
+            dicts and leaves the batch out of `analyzed_runs`.
+        """
         try:
             if method is None:
                 method = self.primary_analysis 
@@ -247,6 +504,24 @@ class BatchAnalysis:
         return analysis.combine_runs(self, average_laser_off=average_laser_off)
 
     def parse_run_shots(self, experiment, verbose=False):
+        """
+        Count the shots of every run in `self.runs`.
+
+        Parameters
+        ----------
+        experiment : spectroscopy_experiment
+            Experiment whose run files are read.
+        verbose : bool, optional
+            Passed to `spectroscopy_run` (default False).
+
+        Notes
+        -----
+        Opens each run whole (start_index 0, no end_index) and takes the length of
+        'lightStatus/xray' through `get_run_shot_properties`. Stores the counts as
+        `self.run_shots`, a dict mapping run number to total shots, which
+        `break_into_shot_ranges` consumes. This is a different object from the
+        `run_shots` dict of counters that each `spectroscopy_run` carries.
+        """
         self.update_status("Parsing run shots.")
         run_shots_dict = {}
         for run in self.runs:
@@ -260,6 +535,25 @@ class BatchAnalysis:
         self.update_status("Run shots parsed.")
 
     def break_into_shot_ranges(self, increment):
+        """
+        Split every counted run into inclusive shot ranges of `increment` shots.
+
+        Parameters
+        ----------
+        increment : int
+            Shots per batch. The last batch of a run may be shorter.
+
+        Notes
+        -----
+        Reads `self.run_shots` (from `parse_run_shots`). When `self.end_index` is
+        set and not -1, a run is truncated to end_index + 1 shots so the shot at
+        `end_index` is included; `self.start_index` is not used and every run
+        starts at shot 0. Each range is a (first, last) pair with both ends
+        inclusive. The result is stored as `self.run_shot_ranges`, a NumPy object
+        array of (run, (first, last)) entries flattened over the runs in
+        `self.run_shots` order; `primary_analysis_parallel_range` submits one task
+        per entry.
+        """
         self.update_status(f"Breaking into shot ranges with increment {increment}.")
         run_shot_ranges_dict = {}
 
@@ -462,6 +756,51 @@ class BatchAnalysis:
                                          allow_mixed_samples=allow_mixed_samples)
 
     def primary_analysis_parallel_range(self, cores, experiment, increment, start_index=None, end_index=None, verbose=False, method=None, tasktimeout=30, combine=True):
+        """
+        Analyze all runs in shot batches on a Pool, then cache and combine them.
+
+        The main batch driver. Every run in `self.runs` is split into batches of
+        `increment` shots, each batch is analyzed by `primary_analysis_range` in a
+        worker, and the surviving batches are sorted, optionally written to the
+        per-run cache and aggregated with `combine_analyzed_runs`.
+
+        Parameters
+        ----------
+        cores : int
+            Worker processes in the Pool.
+        experiment : spectroscopy_experiment
+            Experiment whose run files are analyzed.
+        increment : int
+            Shots per batch. Recorded as `self.increment`, because it sets the
+            batch boundaries and so the pooled error bars and the cache config.
+        start_index, end_index : int, optional
+            Accepted but not used; the shot range of every run comes from
+            `self.end_index` through `break_into_shot_ranges`.
+        verbose : bool, optional
+            Passed to the per-batch analysis (default False).
+        method : callable, optional
+            Per-batch analysis called instead of `self.primary_analysis`, for
+            example `primary_analysis_static`. Its name is recorded as
+            `self.cache_method`.
+        tasktimeout : int, optional
+            Seconds to wait for each batch result (default 30). A batch that times
+            out, or that returns an error dict, is written to the status log and
+            dropped from `analyzed_runs`; the worker itself is not interrupted and
+            the Pool is still joined before returning.
+        combine : bool, optional
+            Aggregate the batches with `combine_analyzed_runs` (default True).
+            Skipped with a status line when no batch survived.
+
+        Notes
+        -----
+        Sets `self.increment`, `self.cache_method`, `self.run_shots` and
+        `self.run_shot_ranges`, calls `_prepare_runs` before the Pool starts, and
+        replaces `self.analyzed_runs`. Wall time, bytes read and written and memory
+        used (from psutil) are written to the status log. When `self.cache_results`
+        is True, `_cache_analyzed_runs` writes one file per run into
+        `self.cache_dir` before combining and refuses runs that are missing
+        batches. Returns None; the results live on this object.
+        """
         analysis = XESAnalysis()
         self.update_status("Starting parallel analysis with shot ranges.")
         # Record what produced these numbers so the cache config is complete:
@@ -576,6 +915,20 @@ class BatchAnalysis:
         self.update_status(f"Analysis completed!")
 
     def saveobject(self, filename):
+        """
+        Pickle this controller to a timestamped file.
+
+        Parameters
+        ----------
+        filename : str
+            Path prefix. The file written is
+            '<filename>_<YYYY-MM-DD_HHMMSS>.pkl', using the highest pickle
+            protocol.
+
+        Notes
+        -----
+        Everything on the object is pickled, including `analyzed_runs`.
+        """
         filename =  str(filename) + '_' + datetime.now().strftime("%Y-%m-%d_%H%M%S") + '.pkl'
         with open(filename, 'wb') as file:
             pickle.dump(self, file, -1)
@@ -583,7 +936,24 @@ class BatchAnalysis:
 
 
 class XESBatchAnalysis(BatchAnalysis):
+    """
+    Time-resolved XES controller with a single spatially reduced ROI.
+
+    Earlier form of the XES analysis: the detector stack is reduced to one
+    combined ROI (`epix_ROI_1`) and summed over pixels before the shots are
+    split by laser arm and binned in time. `_prepare_runs` builds the time axis
+    on the controller so that shot batches share it. The subclass
+    `XESBatchAnalysisRotation` overrides `primary_analysis` with the per-ROI,
+    rotation-aware version that the documented workflows use; see the notes on
+    `primary_analysis` here.
+    """
     def __init__(self):
+        """
+        Initialize with the `BatchAnalysis` defaults.
+
+        Calls `BatchAnalysis.__init__()` without arguments, so `verbose` is False;
+        no further attributes are set here.
+        """
         super().__init__()
 
     def _prepare_runs(self, experiment, verbose=False):
@@ -593,6 +963,42 @@ class XESBatchAnalysis(BatchAnalysis):
  
     
     def primary_analysis(self,experiment,run,verbose=False,start_index=None,end_index=None):
+        """
+        Time-binned XES spectra of one run or shot batch, single combined ROI.
+
+        Parameters
+        ----------
+        experiment : spectroscopy_experiment
+            Experiment whose run file is analyzed.
+        run : int
+            Run number.
+        verbose : bool, optional
+            Passed to `spectroscopy_run` (default False).
+        start_index, end_index : int, optional
+            Shot range [start_index, end_index); default to `self.start_index` and
+            `self.end_index`.
+
+        Returns
+        -------
+        spectroscopy_run
+            The run object, if the call sequence completes, carrying
+            `epix_ROI_1_simultaneous_laser_time_binned` and
+            `epix_ROI_1_xray_not_laser_time_binned` with their `_bincount`, `_std`,
+            `_err` and `_normalized` companions, `time_bins`, `delays` and
+            `kbeta_energy` (eV, from the crystal_* defaults). Keys are not purged.
+
+        Notes
+        -----
+        Sequence of calls: resolve the time axis, load `keys` and the `key_epix`
+        stack, spatially reduce `epix` over `rois` into `epix_ROI_1`, zero pixels
+        below `adu_cutoff`, split by laser arm, bin the delays onto `time_bins`
+        using `self.lxt_key`, sum per bin, area-normalize, close the HDF5 handle,
+        build the energy axis and finally apply `filters` to the shot masks. As
+        written, the `reduce_detector_spatial` call passes an `adu_cutoff` keyword
+        that method does not accept, so the call raises TypeError before any
+        binning is done; `XESBatchAnalysisRotation.primary_analysis` is the
+        overriding implementation.
+        """
         if end_index==None:
             end_index=self.end_index
         if start_index==None:
@@ -628,7 +1034,29 @@ class XESBatchAnalysis(BatchAnalysis):
         return f
     
 class XESBatchAnalysisRotation(XESBatchAnalysis):
+    """
+    Per-ROI, time-resolved XES controller; the documented XES workflow.
+
+    Loads the detector stack named by `key_epix`, cuts it into the column ROIs
+    in `rois` (combined into `epix_ROI_1`, or one `epix_ROI_<n>` per ROI when
+    `combine_rois` is False), zeroes pixels below `adu_cutoff`, patches
+    `pixels_to_patch`, rotates each ROI by `angle`, splits the shots by laser
+    arm and sums the emission spectra per time bin, with an energy axis per ROI
+    from `crystal_dict` or the crystal_* defaults. Optional droplet
+    reconstruction (`use_droplets`) and hit finding (`hitfind`). Normally
+    driven through `primary_analysis_parallel_range`, whose `method=` argument
+    selects `primary_analysis_static` or `primary_analysis_static_laser` for
+    spectra without time resolution. `hit_find` is a per-shot intensity
+    diagnostic and `append_arbitrary_filtering` writes a shot mask into the
+    run files.
+    """
     def __init__(self):
+        """
+        Initialize with the `XESBatchAnalysis` defaults.
+
+        Calls the parent constructor without arguments; no further attributes are
+        set here.
+        """
         super().__init__()
 
     def normalized_spectrum_scatter(self, f, reduced_key, indices_key):
@@ -664,6 +1092,28 @@ class XESBatchAnalysisRotation(XESBatchAnalysis):
         return norm_std
 
     def append_arbitrary_filtering(self,xes_experiment,verbose=False,basepath='.'):
+        """
+        Write an 'arbitrary_filter' shot mask into each run's HDF5 file.
+
+        Parameters
+        ----------
+        xes_experiment : spectroscopy_experiment
+            Experiment whose run files are modified.
+        verbose : bool, optional
+            Passed to `spectroscopy_run` (default False).
+        basepath : str, optional
+            Directory holding one text file per run named '<run:03d>_indices.txt'
+            (default '.'), each a list of integer shot indices to keep.
+
+        Notes
+        -----
+        For every run in `self.runs` the smalldata file is opened in append mode,
+        an existing 'arbitrary_filter' dataset is deleted, and a new float dataset
+        of length total_shots is written with 1 at the listed indices and 0
+        elsewhere. This modifies the run files in place.
+        `spectroscopy_run.set_arbitrary_filter` reads the dataset back when
+        `self.arbitrary_filter` is True in `primary_analysis_static`.
+        """
         for run in self.runs:
             f=spectroscopy_run(xes_experiment,run,verbose=verbose,start_index=0,end_index=None)
             f.run_file
@@ -678,11 +1128,36 @@ class XESBatchAnalysisRotation(XESBatchAnalysis):
                 hf.create_dataset('arbitrary_filter', data=insert_filter)
                 self.update_status(f'Arbitrary filter appended to hdf5 file: {f.run_file} using {target_file}')
     def primary_analysis_static_parallel_loop(self, cores, experiment, verbose=False):
+        """
+        Run `primary_analysis_static` on each whole run in its own worker.
+
+        Parameters
+        ----------
+        cores : int
+            Worker processes in the Pool.
+        experiment : spectroscopy_experiment
+            Experiment whose run files are analyzed.
+        verbose : bool, optional
+            Passed to `primary_analysis_static` (default False).
+
+        Notes
+        -----
+        `Pool.imap` passes each run positionally, which matches the run-first
+        signature of `primary_analysis_static`. Results are sorted by (run_number,
+        end_index) into `self.analyzed_runs`. The nested `callback` is defined but
+        not used. No timeout, no `_prepare_runs`, no caching and no combine step.
+        """
         self.update_status(f"Starting parallel analysis loop with cores={cores}, experiment={experiment}, verbose={verbose}.")
         pool = Pool(processes=cores)
         analyzed_runs = []
 
         def callback(result):
+            """
+            Append a worker result to the enclosing `analyzed_runs` list.
+
+            Defined for use as a Pool callback but never registered; the loop appends
+            the `imap` results directly.
+            """
             analyzed_runs.append(result)
 
         with tqdm(total=len(self.runs), desc="Processing Runs", unit="Run") as pbar:
@@ -698,6 +1173,47 @@ class XESBatchAnalysisRotation(XESBatchAnalysis):
         self.update_status("Parallel analysis loop completed.")
 
     def primary_analysis_static(self, run, experiment, verbose=False, start_index=None,end_index=None):
+        """
+        Static (not time-resolved) XES spectrum of one run or shot batch.
+
+        Note the argument order, run before experiment: it is what lets
+        `primary_analysis_static_parallel_loop` pass the run positionally, and
+        `primary_analysis_range` calls it with keyword arguments.
+
+        Parameters
+        ----------
+        run : int
+            Run number.
+        experiment : spectroscopy_experiment
+            Experiment whose run file is analyzed.
+        verbose : bool, optional
+            Passed to `spectroscopy_run` (default False).
+        start_index, end_index : int, optional
+            Shot range [start_index, end_index); default to `self.start_index` and
+            `self.end_index`.
+
+        Returns
+        -------
+        spectroscopy_run
+            Purged down to `self.keys_to_save`: `epix` (the shot-summed, optionally
+            transposed, patched and rotated image), `epix_ROI_1` (that image summed
+            over the columns of `rois`, a 1D spectrum), `run_shots`, `sum_images`
+            when hit finding ran, and the bookkeeping keys.
+
+        Notes
+        -----
+        Loads `keys` and the `key_epix` stack (restricted to the `import_roi`
+        columns while loading), applies `filters` to the shot masks, then keeps
+        only X-ray shots in `epix` in place, or X-ray shots flagged by the file's
+        'arbitrary_filter' dataset when `self.arbitrary_filter` is True. Pixels
+        below `adu_cutoff` are zeroed. With `hitfind`, shots whose summed image is
+        not above median - 1 std are dropped, and `run_shots['XES_Hits']` and
+        `sum_images` are recorded. The stack is summed over shots, optionally
+        transposed, patched along axis 0 with `pixels_to_patch` in `patch_mode`,
+        rotated by `angle` degrees, and reduced over `rois` into `epix_ROI_1`.
+        Extends `self.keys_to_save` in place on every call. No energy axis is
+        built.
+        """
         if end_index==None:
             end_index=self.end_index
         if start_index==None:
@@ -746,6 +1262,43 @@ class XESBatchAnalysisRotation(XESBatchAnalysis):
         return f
     
     def primary_analysis_static_laser(self, run, experiment, verbose=False, start_index=None, end_index=None):
+        """
+        Static XES spectra split by laser arm for one run or shot batch.
+
+        Parameters
+        ----------
+        run : int
+            Run number (run comes before experiment, as in
+            `primary_analysis_static`).
+        experiment : spectroscopy_experiment
+            Experiment whose run file is analyzed.
+        verbose : bool, optional
+            Passed to `spectroscopy_run` (default False).
+        start_index, end_index : int, optional
+            Shot range [start_index, end_index); default to `self.start_index` and
+            `self.end_index`.
+
+        Returns
+        -------
+        spectroscopy_run
+            Purged down to `self.keys_to_save`: `epix` and `epix_ROI_1` (all
+            shots), `epix_simultaneous_laser_ROI_1` (laser on) and
+            `epix_xray_not_laser_ROI_1` (laser off) spectra, `run_shots`,
+            `sum_images` when hit finding ran, and the bookkeeping keys.
+
+        Notes
+        -----
+        Loads `keys` and the `key_epix` stack (restricted to `import_roi`),
+        applies `filters`, zeroes pixels below `adu_cutoff`, then builds
+        `epix_simultaneous_laser` and `epix_xray_not_laser` from the shot masks.
+        For each of `epix`, `epix_simultaneous_laser` and `epix_xray_not_laser`:
+        optional hit finding (summed image above 100 and above median - 1 std; the
+        count is stored as `run_shots['XES_Hits_<key>']` and `sum_images` is
+        overwritten each time), sum over shots, optional transpose, pixel patching
+        along axis 0, rotation by `angle` degrees and reduction over `rois` into
+        `<key>_ROI_1`. The arbitrary filter is not applied here (commented out).
+        Extends `self.keys_to_save` in place on every call.
+        """
         if end_index is None:
             end_index = self.end_index
         if start_index is None:
@@ -807,6 +1360,55 @@ class XESBatchAnalysisRotation(XESBatchAnalysis):
         return f
         
     def primary_analysis(self,experiment,run,verbose=False,start_index=None,end_index=None):
+        """
+        Time-binned, per-ROI XES spectra of one run or shot batch.
+
+        Parameters
+        ----------
+        experiment : spectroscopy_experiment
+            Experiment whose run file is analyzed.
+        run : int
+            Run number.
+        verbose : bool, optional
+            Passed to `spectroscopy_run` (default False).
+        start_index, end_index : int, optional
+            Shot range [start_index, end_index); default to `self.start_index` and
+            `self.end_index`, and are written back to those attributes.
+
+        Returns
+        -------
+        spectroscopy_run
+            Purged down to `self.keys_to_save`. For every ROI in `self.roi_list`
+            ('epix_ROI_1', or one per ROI when `combine_rois` is False) and for
+            each arm label `<roi>_simultaneous_laser_reduced` (laser on) and
+            `<roi>_xray_not_laser_reduced` (laser off): `_time_binned` (sum of the
+            per-shot spectra in each time bin, shape (time bins, pixels)),
+            `_bincount`, `_std`, `_err` and `_norm_std`; plus `time_bins`,
+            `<roi>_energy` (eV), `run_shots` and the bookkeeping keys.
+
+        Notes
+        -----
+        Steps, in order: resolve `time_bins`; load `keys` and the shot masks;
+        build the delay axis in picoseconds from 'lxt_ttc', 'encoder' and
+        'time_tool_correction' (the default keys of `time_binning`; `self.lxt_key`
+        is not passed) and bin it onto `time_bins`; append two 'delays' range
+        filters to `self.filters` (on every call) and apply all filters to the
+        shot masks; split `timing_bin_indices` by arm; load the detector either by
+        droplet reconstruction (`use_droplets`) or from `key_epix` with
+        `import_roi`, then cut `rois` into `epix_ROI_1` or one `epix_ROI_<n>` each;
+        set `self.roi_list`. With `hitfind`, `epix`, the `xray`/`laser`/
+        `simultaneous` masks and every loaded friendly-name key are cut down to the
+        hits (the ROI arrays and `timing_bin_indices` already built are not). Per
+        ROI: zero pixels below `adu_cutoff` (skipped with droplets), patch
+        `pixels_to_patch` along axis 1, rotate by `angle` degrees (a list gives one
+        angle per ROI; a list of the wrong length applies its first entry to all),
+        select the shots of each arm, sum over the last image axis and flip the
+        pixel axis to get per-shot spectra, record the spread of the
+        area-normalized spectra (`normalized_spectrum_scatter`), sum per time bin
+        with `reduce_detector_temporal`, and build the energy axis from
+        `_crystal_geometry`. `self.keys_to_save` is extended in place with every
+        produced key.
+        """
         if end_index==None:
             end_index=self.end_index
         if start_index==None:
@@ -936,6 +1538,38 @@ class XESBatchAnalysisRotation(XESBatchAnalysis):
         return f
 
     def hit_find(self,experiment,run,verbose=False,start_index=None,end_index=None):
+        """
+        Per-shot total detector intensity, a hit-finding diagnostic.
+
+        Parameters
+        ----------
+        experiment : spectroscopy_experiment
+            Experiment whose run file is read.
+        run : int
+            Run number.
+        verbose : bool, optional
+            Passed to `spectroscopy_run` (default False).
+        start_index, end_index : int, optional
+            Shot range [start_index, end_index); default to `self.start_index` and
+            `self.end_index`.
+
+        Returns
+        -------
+        spectroscopy_run
+            With `epix` replaced by a 1D array of the per-shot image sums after
+            pixels below `adu_cutoff` were zeroed, the `keys` arrays, the shot
+            masks narrowed by `filters`, and `run_shots`. Nothing is purged, and
+            the HDF5 handle opened by `load_run_key_delayed` is left open as `h5`.
+
+        Notes
+        -----
+        Does no thresholding itself and sets no threshold anywhere. The primary
+        analyses call `HitFinding.basic_detect` with a fixed cutoff (summed image
+        above median - 1 std, plus a floor of 100 everywhere except
+        `primary_analysis_static`), so the returned `epix` is for inspecting the
+        per-shot intensity distribution that cutoff acts on. `pixels_to_patch` is
+        copied onto the analysis object but no patching is applied.
+        """
         if end_index==None:
             end_index=self.end_index
         if start_index==None:
@@ -1004,13 +1638,69 @@ class _RIXSMixin:
         return np.asarray(bins)
 
     def combine_analyzed_runs(self, analysis, average_laser_off=False):
+        """
+        Sum the RIXS planes of all shot batches with `combine_rixs_batches`.
+
+        Parameters
+        ----------
+        analysis : XESAnalysis
+            Supplies `combine_rixs_batches`.
+        average_laser_off : bool, optional
+            Must be False; a time-averaged laser-off reference is not implemented
+            for RIXS.
+
+        Returns
+        -------
+        dict
+            The combined arrays, which are also stored on this object:
+            `<roi>_summed_laser_on` and `<roi>_summed_laser_off` with `_std`,
+            `_err` and `_bincount`, plus `energy_bins`, `roi_list`, the
+            `<roi>_energy` axes and `time_bins` when the batches carry one (always
+            for `RIXSBatchAnalysis_2D`, only with a configured time axis for
+            `RIXSBatchAnalysis_1D`).
+
+        Raises
+        ------
+        ValueError
+            If `average_laser_off` is True, or (from `combine_rixs_batches`) if
+            there are no batches or they do not share one energy and time axis.
+        """
         if average_laser_off:
             raise ValueError('average_laser_off is not implemented for RIXS analysis.')
         return analysis.combine_rixs_batches(self)
 
 
 class RIXSBatchAnalysis_2D(_RIXSMixin, BatchAnalysis):     
+    """
+    RIXS controller binned in both delay time and incident energy.
+
+    Per ROI and laser arm, the emission spectra are summed per (time bin,
+    incident-energy bin), giving arrays of shape (time bins, energy bins,
+    pixels). The incident-energy axis comes from `_RIXSMixin`: `energy_bins` if
+    set, else the unique 'energy_E_setpoint' values of the whole run, else a
+    regular grid from `minenergy`, `maxenergy` and `numpoints_energy`. A time
+    axis is required (`time_bins`, or `mintime` and `maxtime` with `numpoints`
+    or `time_step`). Batches are combined by summation with
+    `combine_rixs_batches`.
+    """
     def __init__(self, *args, **kwargs):
+        """
+        Set the RIXS defaults on top of the `BatchAnalysis` ones.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Passed to `BatchAnalysis.__init__` (`verbose`).
+
+        Notes
+        -----
+        Sets `mintime`, `maxtime`, `numpoints` and `time_step` to None (a time
+        axis must be supplied before analysis), `minenergy` 7.105, `maxenergy`
+        7.135 and `numpoints_energy` 90 for the fallback incident-energy grid (in
+        the units of the loaded 'energy' key; the defaults are keV values around
+        the Fe K edge), `energy_bins` None, `energy_bins_by_run` {} (filled by
+        `_prepare_runs`) and `filters` [].
+        """
         super().__init__(*args, **kwargs)
         self.mintime=None
         self.maxtime=None
@@ -1024,10 +1714,61 @@ class RIXSBatchAnalysis_2D(_RIXSMixin, BatchAnalysis):
         self.filters=[]
 
     def _prepare_runs(self, experiment, verbose=False):
+        """
+        Collect each run's incident-energy setpoints and build the time axis.
+
+        Runs `_RIXSMixin._prepare_runs`, which fills `energy_bins_by_run` unless
+        `energy_bins` is set, then `_resolve_time_bins`, which raises ValueError
+        if no time axis was configured. Called before shot batches are dispatched
+        so every batch of a run shares both axes.
+        """
         _RIXSMixin._prepare_runs(self, experiment, verbose)
         self._resolve_time_bins()
 
     def primary_analysis(self,experiment,run,verbose=False,start_index=None,end_index=None):
+        """
+        Time- and incident-energy-binned XES of one run or shot batch.
+
+        Parameters
+        ----------
+        experiment : spectroscopy_experiment
+            Experiment whose run file is analyzed.
+        run : int
+            Run number.
+        verbose : bool, optional
+            Passed to `spectroscopy_run` (default False).
+        start_index, end_index : int, optional
+            Shot range [start_index, end_index); default to `self.start_index` and
+            `self.end_index`, and are written back to those attributes.
+
+        Returns
+        -------
+        spectroscopy_run
+            Purged down to `self.keys_to_save`. For every ROI in `self.roi_list`
+            and each arm label `<roi>_simultaneous_laser_reduced` and
+            `<roi>_xray_not_laser_reduced`: `_time_energy_binned` (per-shot spectra
+            summed per bin, shape (time bins, energy bins, pixels)), `_bincount`
+            and `_std`; plus `time_bins`, `energy_bins`, `<roi>_energy` (eV,
+            emission axis), `run_shots` and the bookkeeping keys. No `_err` or
+            `_norm_std` is produced on this path.
+
+        Notes
+        -----
+        Same structure as `XESBatchAnalysisRotation.primary_analysis` with an
+        incident-energy axis added. When `scattering` is True the summed
+        'epix10k2M/azav_azav' signal replaces `ipm`. The delay axis is binned onto
+        `time_bins` and two 'delays' range filters are appended to `self.filters`
+        on every call; the 'energy' key is binned onto `_batch_energy_bins(f, run)`
+        with `XASAnalysis.energy_binning`; both `timing_bin_indices` and
+        `energy_bin_indices` are split by arm; the detector is loaded by droplet
+        reconstruction or from `key_epix` with `import_roi` and cut into `rois`;
+        optional hit finding cuts `epix`, the shot masks and the friendly-name keys
+        (not the ROI arrays or the bin indices). Per ROI: ADU zeroing, pixel
+        patching, rotation by `angle`, arm selection, sum over the last image axis
+        with a flip of the pixel axis, `reduce_detector_2D(average=False)`, and the
+        energy axis from `_crystal_geometry`. `self.keys_to_save` is extended in
+        place.
+        """
         if end_index==None:
             end_index=self.end_index
         if start_index==None:
@@ -1155,7 +1896,35 @@ class RIXSBatchAnalysis_2D(_RIXSMixin, BatchAnalysis):
         return f
         
 class RIXSBatchAnalysis_1D(_RIXSMixin, BatchAnalysis):     
+    """
+    RIXS controller binned in incident energy, with an optional time axis.
+
+    Per ROI and laser arm, the emission spectra are summed per incident-energy
+    bin, giving (energy bins, pixels) planes. The incident-energy axis comes
+    from `_RIXSMixin` (`energy_bins`, else the whole run's 'energy_E_setpoint'
+    values, else a regular grid). Delays are binned and range-filtered only
+    when a time axis was configured through `time_bins`, `numpoints` or
+    `time_step`; the time axis is not used for the reduction. Batches are
+    combined by summation with `combine_rixs_batches`.
+    """
     def __init__(self, *args, **kwargs):
+        """
+        Set the RIXS defaults on top of the `BatchAnalysis` ones.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Passed to `BatchAnalysis.__init__` (`verbose`).
+
+        Notes
+        -----
+        Sets `mintime`, `maxtime`, `numpoints` and `time_step` to None (a time
+        axis is optional for this controller), `minenergy` 7.105, `maxenergy`
+        7.135 and `numpoints_energy` 90 for the fallback incident-energy grid (in
+        the units of the loaded 'energy' key; the defaults are keV values around
+        the Fe K edge), `energy_bins` None, `energy_bins_by_run` {} (filled by
+        `_prepare_runs`) and `filters` [].
+        """
         super().__init__(*args, **kwargs)
         self.mintime=None
         self.maxtime=None
@@ -1169,11 +1938,55 @@ class RIXSBatchAnalysis_1D(_RIXSMixin, BatchAnalysis):
         self.filters=[]
 
     def _prepare_runs(self, experiment, verbose=False):
+        """
+        Collect each run's incident-energy setpoints; build the time axis if asked.
+
+        Runs `_RIXSMixin._prepare_runs`, then `_resolve_time_bins` only when
+        `time_bins`, `numpoints` or `time_step` is set, so a RIXS plane without
+        time resolution needs no delay axis.
+        """
         _RIXSMixin._prepare_runs(self, experiment, verbose)
         if self.time_bins is not None or self.numpoints is not None or self.time_step is not None:
             self._resolve_time_bins()
 
     def primary_analysis(self,experiment,run,verbose=False,start_index=None,end_index=None):
+        """
+        Incident-energy-binned XES of one run or shot batch.
+
+        Parameters
+        ----------
+        experiment : spectroscopy_experiment
+            Experiment whose run file is analyzed.
+        run : int
+            Run number.
+        verbose : bool, optional
+            Passed to `spectroscopy_run` (default False).
+        start_index, end_index : int, optional
+            Shot range [start_index, end_index); default to `self.start_index` and
+            `self.end_index`, and are written back to those attributes.
+
+        Returns
+        -------
+        spectroscopy_run
+            Purged down to `self.keys_to_save`. For every ROI in `self.roi_list`
+            and each arm label `<roi>_simultaneous_laser_reduced` and
+            `<roi>_xray_not_laser_reduced`: `_energy_binned` (per-shot spectra
+            summed per incident-energy bin, shape (energy bins, pixels)),
+            `_bincount` and `_std`; plus `energy_bins`, `<roi>_energy` (eV,
+            emission axis), `time_bins` when a time axis was configured,
+            `run_shots` and the bookkeeping keys.
+
+        Notes
+        -----
+        As `RIXSBatchAnalysis_2D.primary_analysis`, except that delay binning and
+        the two appended 'delays' filters happen only when `time_bins`,
+        `numpoints` or `time_step` is set, only `energy_bin_indices` is split by
+        arm, and each ROI is reduced with `reduce_detector_1D(average=False)` over
+        `energy_bins`. When `scattering` is True the summed 'epix10k2M/azav_azav'
+        signal replaces `ipm`. Hit finding, ADU zeroing, pixel patching, rotation
+        and the flip of the pixel axis are applied as in the 2D controller.
+        `self.keys_to_save` is extended in place.
+        """
         if end_index==None:
             end_index=self.end_index
         if start_index==None:
@@ -1299,7 +2112,38 @@ class RIXSBatchAnalysis_1D(_RIXSMixin, BatchAnalysis):
     
 
 class XASBatchAnalysis(BatchAnalysis):
+    """
+    Time- and incident-energy-resolved XAS controller for 1D signals.
+
+    Works on per-shot scalar keys rather than detector images: the detector
+    signal under the friendly name 'epix' (for example an ROI sum) and the I0
+    channel under 'ipm' (replaced by the summed epix10k2M azimuthal average
+    when `scattering` is True). `primary_analysis` sums both per (time bin,
+    incident-energy bin) and laser arm for a whole run;
+    `primary_analysis_static` sums per incident-energy bin only. The energy
+    axis is `energy_bins` if set, else the unique 'energy_E_setpoint' values of
+    the first run analyzed, else a grid from `minenergy`, `maxenergy` and
+    `numpoints_energy`. This is the controller gui.py drives.
+    """
     def __init__(self, *args, **kwargs):
+        """
+        Set the XAS defaults on top of the `BatchAnalysis` ones.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Passed to `BatchAnalysis.__init__` (`verbose`).
+
+        Notes
+        -----
+        Sets `mintime`, `maxtime`, `numpoints` and `time_step` to None (a time
+        axis must be supplied before `primary_analysis`), `minenergy` 7.105,
+        `maxenergy` 7.135 and `numpoints_energy` 90 for the fallback
+        incident-energy grid (in the units of the loaded 'energy' key; the defaults
+        are keV values around the Fe K edge), and `filters` []. `energy_bins` is
+        not set; the primary analyses create it from the first run when the user
+        has not.
+        """
         super().__init__(*args, **kwargs)
         self.mintime=None
         self.maxtime=None
@@ -1315,6 +2159,24 @@ class XASBatchAnalysis(BatchAnalysis):
         self._resolve_time_bins()
 
     def primary_analysis_loop(self, experiment, verbose=False):
+        """
+        Run `primary_analysis` on every run in `self.runs`, one after another.
+
+        Parameters
+        ----------
+        experiment : spectroscopy_experiment
+            Experiment whose run files are analyzed.
+        verbose : bool, optional
+            Passed to `primary_analysis` (default False).
+
+        Notes
+        -----
+        Same behavior as `BatchAnalysis.primary_analysis_loop`: whole runs,
+        results in `self.analyzed_runs` in `self.runs` order, no `_prepare_runs`,
+        no combine. Because `primary_analysis` stores the first run's energy axis
+        on `self.energy_bins`, the later runs in the loop are binned onto that
+        axis.
+        """
         self.update_status(f"Starting primary analysis loop with experiment={experiment}, verbose={verbose}.")
         analyzed_runs = []
         for run in self.runs:
@@ -1322,6 +2184,28 @@ class XASBatchAnalysis(BatchAnalysis):
         self.analyzed_runs = analyzed_runs
         self.update_status("Primary analysis loop completed.")
     def primary_analysis_parallel_loop(self, cores, experiment, verbose=False):
+        """
+        Run `primary_analysis` on each run in its own worker process.
+
+        Parameters
+        ----------
+        cores : int
+            Worker processes in the Pool.
+        experiment : spectroscopy_experiment
+            Experiment whose run files are analyzed.
+        verbose : bool, optional
+            Passed to `primary_analysis` (default False).
+
+        Notes
+        -----
+        Same behavior as `BatchAnalysis.primary_analysis_parallel_loop`:
+        `_prepare_runs` builds the time axis first, the runs go through
+        `Pool.imap` via `_primary_analysis_for_run`, the results are sorted by
+        (run_number, end_index) into `self.analyzed_runs`, and the `energy_bins` a
+        worker derived for the first run is copied onto this object when
+        `self.energy_bins` is unset. Each worker without `energy_bins` derives its
+        own axis from its run's setpoints. No timeout, caching or combine step.
+        """
         self.update_status(f"Starting parallel analysis loop with cores={cores}, experiment={experiment}, verbose={verbose}.")
         # Axes derived inside the workers never reach this object, so build them here first
         self._prepare_runs(experiment, verbose)
@@ -1344,6 +2228,43 @@ class XASBatchAnalysis(BatchAnalysis):
             self.energy_bins = analyzed_runs[0].energy_bins
         self.update_status("Parallel analysis loop completed.")
     def primary_analysis(self,experiment,run,verbose=False):
+        """
+        Time- and energy-binned signal and I0 sums for one whole run.
+
+        Parameters
+        ----------
+        experiment : spectroscopy_experiment
+            Experiment whose run file is analyzed.
+        run : int
+            Run number; the whole run is read.
+        verbose : bool, optional
+            Passed to `spectroscopy_run` (default False).
+
+        Returns
+        -------
+        spectroscopy_run
+            With `epix_simultaneous_laser_time_energy_binned`,
+            `epix_xray_not_laser_time_energy_binned`,
+            `ipm_simultaneous_laser_time_energy_binned` and
+            `ipm_xray_not_laser_time_energy_binned`, each of shape (time bins,
+            energy bins) with `_bincount` and `_std` companions, plus `time_bins`,
+            `energy_bins`, `delays`, the loaded keys and the arm-split copies of
+            `epix`, `ipm`, `energy` and the bin indices. Nothing is purged.
+
+        Notes
+        -----
+        Loads `keys`; when `scattering` is True the summed 'epix10k2M/azav_azav'
+        signal replaces `ipm`. Resolves `time_bins`. The energy axis is
+        `self.energy_bins` if that attribute exists, else the unique
+        'energy_E_setpoint' values of this run, else linspace(minenergy,
+        maxenergy, numpoints_energy); a derived axis is stored on
+        `self.energy_bins`, so the first run analyzed fixes it for the rest. Bins
+        the delay axis (picoseconds), appends two 'delays' range filters to
+        `self.filters` on every call, bins 'energy' onto `energy_bins` with the
+        bins as centers, applies `filters`, splits by laser arm and reduces with
+        `reduce_detector_2D`. The arrays are sums per bin: `average=True` is
+        passed, but `reduce_detector_2D` does not apply it.
+        """
         f=spectroscopy_run(experiment,run,verbose=verbose)
         f.get_run_shot_properties()
         f.load_run_keys(self.keys,self.friendly_names)
@@ -1396,6 +2317,40 @@ class XASBatchAnalysis(BatchAnalysis):
         return f
 
     def primary_analysis_static(self,experiment,run,verbose=False):
+        """
+        Energy-binned signal and I0 sums for one whole run, no time axis.
+
+        Parameters
+        ----------
+        experiment : spectroscopy_experiment
+            Experiment whose run file is analyzed.
+        run : int
+            Run number; the whole run is read.
+        verbose : bool, optional
+            Passed to `spectroscopy_run` (default False).
+
+        Returns
+        -------
+        spectroscopy_run
+            With `epix_simultaneous_laser_energy_binned`,
+            `epix_xray_not_laser_energy_binned`,
+            `ipm_simultaneous_laser_energy_binned` and
+            `ipm_xray_not_laser_energy_binned` (sums per incident-energy bin, one
+            value per bin) with `_bincount` and `_std`, plus `energy_bins`, the
+            loaded keys and the arm-split copies. Nothing is purged. These are the
+            key names `XASBatchAnalysis_1D_energy.primary_analysis` produces.
+
+        Notes
+        -----
+        The energy axis is `self.energy_bins` if set, else the unique
+        'energy_E_setpoint' values of this run, else linspace(minenergy,
+        maxenergy, numpoints_energy); whichever is used is stored on
+        `self.energy_bins`. When `scattering` is True the summed
+        'epix10k2M/azav_azav' signal replaces `ipm`. Applies `filters`, bins
+        'energy' with the bins as centers, splits the bin indices and then `epix`
+        and `ipm` by laser arm, and reduces each with
+        `reduce_detector_1D(average=False)`. No delay filters are added.
+        """
         f=spectroscopy_run(experiment,run,verbose=verbose)
         f.get_run_shot_properties()
         f.load_run_keys(self.keys,self.friendly_names)
@@ -1438,13 +2393,70 @@ class XASBatchAnalysis(BatchAnalysis):
         return f
 
 class XASBatchAnalysis_1D_energy(BatchAnalysis):
+    """
+    Static XAS controller: signal and I0 summed per incident-energy bin.
+
+    Whole-run analysis of the scalar 'epix' and 'ipm' keys with no time axis.
+    The energy axis is `energy_bins` if set, else the unique
+    'energy_E_setpoint' values of the first run analyzed, else a grid from
+    `minenergy`, `maxenergy` and `numpoints_energy`. Produces the same keys as
+    `XASBatchAnalysis.primary_analysis_static`.
+    """
     def __init__(self, *args, **kwargs):
+        """
+        Set the energy-grid defaults on top of the `BatchAnalysis` ones.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Passed to `BatchAnalysis.__init__` (`verbose`).
+
+        Notes
+        -----
+        Sets `minenergy` 7.105, `maxenergy` 7.135 and `numpoints_energy` 100 for
+        the fallback incident-energy grid (in the units of the loaded 'energy' key;
+        the defaults are keV values around the Fe K edge), and `filters` []. No
+        time attributes are changed and `energy_bins` is left unset.
+        """
         super().__init__(*args, **kwargs)
         self.minenergy=7.105
         self.maxenergy=7.135
         self.numpoints_energy=100
         self.filters=[]
     def primary_analysis(self,experiment,run,verbose=False):
+        """
+        Energy-binned signal and I0 sums for one whole run.
+
+        Parameters
+        ----------
+        experiment : spectroscopy_experiment
+            Experiment whose run file is analyzed.
+        run : int
+            Run number; the whole run is read.
+        verbose : bool, optional
+            Passed to `spectroscopy_run` (default False).
+
+        Returns
+        -------
+        spectroscopy_run
+            With `epix_simultaneous_laser_energy_binned`,
+            `epix_xray_not_laser_energy_binned`,
+            `ipm_simultaneous_laser_energy_binned` and
+            `ipm_xray_not_laser_energy_binned` (sums per incident-energy bin) with
+            `_bincount` and `_std`, plus `energy_bins`, `energy_bin_indices`, the
+            loaded keys and the arm-split copies of `epix`, `ipm` and `energy`.
+            Nothing is purged.
+
+        Notes
+        -----
+        Loads `keys`; when `scattering` is True the summed 'epix10k2M/azav_azav'
+        signal replaces `ipm`. The energy axis is `self.energy_bins` if that
+        attribute exists, else the unique 'energy_E_setpoint' values of this run,
+        else linspace(minenergy, maxenergy, numpoints_energy); a derived axis is
+        stored on `self.energy_bins`, so the first run fixes it for later runs.
+        Bins 'energy' with the bins as centers, applies `filters`, splits by laser
+        arm and reduces with `reduce_detector_1D(average=False)`.
+        """
         f=spectroscopy_run(experiment,run,verbose=verbose)
         f.get_run_shot_properties()
         
@@ -1492,7 +2504,34 @@ class XASBatchAnalysis_1D_energy(BatchAnalysis):
         return f
 
 class XASBatchAnalysis_1D_time(BatchAnalysis):
+    """
+    Time-resolved XAS controller at fixed incident energy.
+
+    Whole-run analysis of the scalar 'epix' and 'ipm' keys summed per delay
+    bin and laser arm, giving kinetics traces. The time axis is the
+    `time_bins` attribute, built at construction from the defaults -2 to 10 ps
+    in 240 points; assign `time_bins` directly to change it, since
+    `primary_analysis` does not rebuild it from `mintime`, `maxtime` and
+    `numpoints`.
+    """
     def __init__(self, *args, **kwargs):
+        """
+        Set the time-axis defaults on top of the `BatchAnalysis` ones.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Passed to `BatchAnalysis.__init__` (`verbose`).
+
+        Notes
+        -----
+        Sets `mintime` -2.0 and `maxtime` 10.0 (picoseconds), `numpoints` 240 and
+        `time_bins` = linspace(mintime, maxtime, numpoints) evaluated here, so
+        later changes to the three scalars do not move the axis unless `time_bins`
+        is reassigned. Also sets `minenergy` 7.105, `maxenergy` 7.135 and
+        `numpoints_energy` 90, which this controller's `primary_analysis` does not
+        read, and `filters` [].
+        """
         super().__init__(*args, **kwargs)
         self.mintime=-2.0
         self.maxtime=10.0
@@ -1503,6 +2542,38 @@ class XASBatchAnalysis_1D_time(BatchAnalysis):
         self.time_bins=np.linspace(self.mintime,self.maxtime,self.numpoints)
         self.filters=[]
     def primary_analysis(self,experiment,run,verbose=False):
+        """
+        Time-binned signal and I0 sums for one whole run.
+
+        Parameters
+        ----------
+        experiment : spectroscopy_experiment
+            Experiment whose run file is analyzed.
+        run : int
+            Run number; the whole run is read.
+        verbose : bool, optional
+            Passed to `spectroscopy_run` (default False).
+
+        Returns
+        -------
+        spectroscopy_run
+            With `epix_simultaneous_laser_time_binned`,
+            `epix_xray_not_laser_time_binned`, `ipm_simultaneous_laser_time_binned`
+            and `ipm_xray_not_laser_time_binned` (sums per delay bin, one value per
+            entry of `time_bins`) with `_bincount` and `_std`, plus `time_bins`,
+            `time_bins_centered`, `delays`, `timing_bin_indices`, the loaded keys
+            and the arm-split copies. Nothing is purged.
+
+        Notes
+        -----
+        Loads `keys`; when `scattering` is True the summed 'epix10k2M/azav_azav'
+        signal replaces `ipm`. Builds the delay axis in picoseconds from
+        'lxt_ttc', 'encoder' and 'time_tool_correction' and bins it onto
+        `self.time_bins` (used as is; `_resolve_time_bins` is not called), appends
+        two 'delays' range filters to `self.filters` on every call, applies
+        `filters`, splits `epix`, `ipm` and `timing_bin_indices` by laser arm and
+        reduces with `reduce_detector_1D(average=False)`.
+        """
         f=spectroscopy_run(experiment,run,verbose=verbose)
         analysis=XASAnalysis()
         
@@ -1538,10 +2609,75 @@ class XASBatchAnalysis_1D_time(BatchAnalysis):
         return f
 
 class ScanAnalysis_1D(BatchAnalysis):
+    """
+    Scan controller: scalar signal and I0 summed per motor position.
+
+    Whole-run analysis for step scans recorded with a 'scan' group in the
+    smalldata file. The per-shot scan variable is read from 'scan/var0', its
+    unique finite values become `scanvar_bins`, and the scalar 'epix' and
+    'ipm' keys are summed per setpoint and laser arm. The raw I0 is kept as
+    `ipm_raw` so filters can be added on it even when `scattering` replaces
+    `ipm`.
+    """
     def __init__(self, *args, **kwargs):
+        """
+        Initialize with the `BatchAnalysis` defaults.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Passed to `BatchAnalysis.__init__` (`verbose`). No further attributes
+            are set here.
+        """
         super().__init__(*args, **kwargs)
         pass
     def primary_analysis(self,experiment,run,verbose=False):
+        """
+        Scan-variable-binned signal and I0 sums for one whole run.
+
+        Parameters
+        ----------
+        experiment : spectroscopy_experiment
+            Experiment whose run file is analyzed.
+        run : int
+            Run number; the whole run is read.
+        verbose : bool, optional
+            Accepted but not used: the run object is created with verbose=True, so
+            its status messages are always printed.
+
+        Returns
+        -------
+        spectroscopy_run
+            With `epix_simultaneous_laser_scanvar_binned`,
+            `epix_xray_not_laser_scanvar_binned`,
+            `ipm_simultaneous_laser_scanvar_binned` and
+            `ipm_xray_not_laser_scanvar_binned` (sums per setpoint) with
+            `_bincount` and `_std`, plus `scan` (per-shot motor readback),
+            `scanvar_bins`, `scanvar_indices`, `motorname`, `ipm_raw`, the loaded
+            keys and the arm-split copies. Nothing is purged.
+
+        Raises
+        ------
+        ValueError
+            If `scattering` is True and the scattering signal has a different
+            number of shots than the run.
+        AttributeError
+            From `bin_uniques`, when the run file has no readable 'scan/var0'
+            (see Notes).
+
+        Notes
+        -----
+        Copies `ipm` to `ipm_raw` before, when `scattering` is True, replacing
+        `ipm` with the summed 'epix10k2M/azav_azav' signal. Applies `filters`,
+        then reads 'scan/var0' into `scan` and the other names in the 'scan' group
+        (except 'varStep') into `motorname`. Any error in that read, including a
+        file with no 'scan' group, is swallowed by a bare except, so `scan` is
+        never set and the following `bin_uniques(f, 'scan')` raises
+        AttributeError. `bin_uniques` sets `scanvar_bins` to the unique finite
+        scan values, used as bin centers, after which `epix`, `ipm` and
+        `scanvar_indices` are split by laser arm and reduced with
+        `reduce_detector_1D(average=False)`.
+        """
         f=spectroscopy_run(experiment,run=run,verbose=True)
         analysis=XASAnalysis()
         f.get_run_shot_properties()
@@ -1594,12 +2730,41 @@ class ScanAnalysis_1D(BatchAnalysis):
         return f
 
 class ScanAnalysis_1D_XES(BatchAnalysis):
+    """
+    Scan-variable-resolved XES controller with shot-batch support.
+
+    Per ROI and laser arm, the emission spectra are summed per scan setpoint,
+    with the I0 ('ipm', or the summed epix10k2M azimuthal average when
+    `scattering` is True) summed per setpoint alongside. Designed for
+    `primary_analysis_parallel_range`: `_prepare_runs` reads each whole run's
+    'scan/var0' setpoints into `scanvar_bins_by_run`, so every shot batch of a
+    run is binned onto the same axis and `combine_analyzed_runs` can sum the
+    batches with `combine_scanvar_batches`. Caches go to
+    'XSpect_processed/scanvar_batches', and `cache_config_extra_keys` adds
+    `scattering` and `filters` to the cache configuration because both change
+    the binned numbers.
+    """
     # Both decide the scanvar numbers and neither is in _CACHE_CONFIG_KEYS:
     # `scattering` swaps the normalization channel to the azimuthal average and
     # `filters` decides which shots are binned at all. See cache_config.
     cache_config_extra_keys = ('scattering', 'filters')
 
     def __init__(self, *args, **kwargs):
+        """
+        Set the scan-XES defaults on top of the `BatchAnalysis` ones.
+
+        Parameters
+        ----------
+        *args, **kwargs
+            Passed to `BatchAnalysis.__init__` (`verbose`).
+
+        Notes
+        -----
+        Sets `scattering` False, `cache_dir` to 'XSpect_processed/scanvar_batches'
+        (kept apart from the time-resolved cache, which uses the same
+        '<experiment>_RunNNNN.pkl' filenames) and `scanvar_bins_by_run` {} (run
+        number to whole-run scan setpoints, filled by `_prepare_runs`).
+        """
         super().__init__(*args, **kwargs)
         self.scattering = False
         # Separate from the temporal cache: both name their files
@@ -1637,6 +2802,25 @@ class ScanAnalysis_1D_XES(BatchAnalysis):
         return np.unique(scan[np.isfinite(scan)])
 
     def _prepare_runs(self, experiment, verbose=False):
+        """
+        Read the whole-run scan setpoints of every run in `self.runs`.
+
+        Parameters
+        ----------
+        experiment : spectroscopy_experiment
+            Experiment whose run files are read.
+        verbose : bool, optional
+            Accepted but not used.
+
+        Notes
+        -----
+        Resets `self.scanvar_bins_by_run` and fills it with
+        `scan_setpoints(experiment, run)` (the unique finite 'scan/var0' values up
+        to `self.end_index`) for each run, logging the count and range of the
+        setpoints. Called by the batch drivers before the Pool starts so that every
+        shot batch of a run is binned onto the same axis. Raises ValueError, from
+        `_read_scan`, when a run file has no 'scan/var0'.
+        """
         self.scanvar_bins_by_run = {}
         for run in self.runs:
             bins = self.scan_setpoints(experiment, run)
@@ -1645,6 +2829,36 @@ class ScanAnalysis_1D_XES(BatchAnalysis):
                                % (run, bins.shape[0], bins[0], bins[-1]))
 
     def combine_analyzed_runs(self, analysis, average_laser_off=False):
+        """
+        Sum the scanvar-binned spectra of all batches.
+
+        Delegates to `combine_scanvar_batches`, the scan counterpart of
+        `combine_runs`.
+
+        Parameters
+        ----------
+        analysis : XESAnalysis
+            Supplies `combine_scanvar_batches`.
+        average_laser_off : bool, optional
+            Must be False; an averaged laser-off reference is not implemented for
+            the scanvar analysis.
+
+        Returns
+        -------
+        dict
+            The combined arrays, also stored on this object:
+            `<roi>_<arm>_scanvar_reduced_reduced` (summed spectra per setpoint),
+            `..._reduced_std` (error on the sum), `..._reduced_spectrum_std`
+            (pooled per-shot spread), `..._bincount`, `ipm_<arm>_scanvar_binned`,
+            `ipm_<arm>_bincount`, plus `scanvar_bins`, `motorname`, `roi_list`,
+            `scanvar_runs`, `total_shots` and the `<roi>_energy` axes.
+
+        Raises
+        ------
+        ValueError
+            If `average_laser_off` is True, or (from `combine_scanvar_batches`) if
+            there are no batches or they do not share one scan axis.
+        """
         if average_laser_off:
             raise ValueError('average_laser_off is not implemented for scanvar analysis.')
         return analysis.combine_scanvar_batches(self)

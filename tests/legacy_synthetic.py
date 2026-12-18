@@ -31,6 +31,14 @@ def make_experiment(directory):
 
 
 def run_path(directory, run):
+    """
+    Path of the synthetic smalldata file for `run` under `directory`.
+
+    Same `<directory>/<EXPERIMENT_ID>_Run<NNNN>.h5` form (zero-padded four-digit run
+    number) that the legacy `spectroscopy_run.run_file` uses, so files written by
+    `write_run` are found by the controllers via `make_experiment(directory)`.
+    `directory` may be a str or a pathlib.Path; the result is always a str.
+    """
     return "%s/%s_Run%04d.h5" % (directory, EXPERIMENT_ID, run)
 
 

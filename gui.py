@@ -26,6 +26,21 @@ class XSpectGUI:
     """Main GUI class for XFEL XAS Analysis"""
     
     def __init__(self):
+        """
+        Build the default tables, all widgets, the layout, and the result slots.
+
+        Sets ``default_key_aliases`` (a Key/Alias DataFrame of nine smalldata keys;
+        ``ipm4/sum`` appears twice, aliased as both ``ipm`` and ``ipm5``) and
+        ``default_filters`` (xray/ipm 400, simultaneous/ipm 400,
+        simultaneous/time_tool_ampl 0.001), then calls ``_create_widgets``, which
+        creates every widget attribute plus the ``key_aliases_df`` and ``filters_df``
+        working copies, and ``_create_layout``, whose result is stored in
+        ``self.layout``. ``self.xas`` (the ``XASBatchAnalysis``), ``self.visualization``
+        (the ``XASVisualization``) and ``self.last_figure`` start as None and are
+        filled by ``_run_analysis``. Also watches ``use_parallel`` so the Number of
+        Cores input is visible only while parallel processing is checked. Prints
+        ``'test'`` to stdout on construction.
+        """
         # Initialize default key aliases
         print('test')
         self.default_key_aliases = pd.DataFrame({
@@ -144,12 +159,29 @@ class XSpectGUI:
 
     
     def _add_key_row(self, event):
+        """
+        Append an empty Key/Alias row to the key-alias table.
+
+        Concatenates a blank row onto ``key_aliases_df``, assigns the new frame to
+        the Tabulator's ``value``, and refreshes the "Key to Filter" options from
+        the Alias column. The table is always given the ``key_aliases_df`` object
+        itself and Panel applies cell edits to that object in place, so edits typed
+        into the table are carried along. ``event`` is the button click and is
+        unused.
+        """
         new_row = pd.DataFrame({'Key': [''], 'Alias': ['']})
         self.key_aliases_df = pd.concat([self.key_aliases_df, new_row], ignore_index=True)
         self.key_aliases_table.value = self.key_aliases_df
         self.new_filter_key.options = self.key_aliases_df['Alias'].tolist()
     
     def _remove_key_row(self, event):
+        """
+        Remove the first selected row from the key-alias table.
+
+        No-op when nothing is selected; only the first selected row is dropped.
+        Rebuilds ``key_aliases_df`` with a fresh 0..n-1 index, pushes it to the
+        Tabulator, and refreshes the "Key to Filter" options. ``event`` is unused.
+        """
         if len(self.key_aliases_table.selection) > 0:
             idx = self.key_aliases_table.selection[0]
             self.key_aliases_df = self.key_aliases_df.drop(idx).reset_index(drop=True)
@@ -157,11 +189,26 @@ class XSpectGUI:
             self.new_filter_key.options = self.key_aliases_df['Alias'].tolist()
     
     def _reset_keys(self, event):
+        """
+        Restore the key-alias table to a copy of ``default_key_aliases``.
+
+        Also refreshes the "Key to Filter" options from the default aliases.
+        ``event`` is unused.
+        """
         self.key_aliases_df = self.default_key_aliases.copy()
         self.key_aliases_table.value = self.key_aliases_df
         self.new_filter_key.options = self.key_aliases_df['Alias'].tolist()
     
     def _add_filter(self, event):
+        """
+        Append a filter row built from the Filter Type, Key and Threshold widgets.
+
+        Concatenates the row onto ``filters_df`` and assigns the new frame to the
+        filters Tabulator's ``value``; the table always holds the ``filters_df``
+        object itself and Panel applies cell edits to it in place, so typed edits
+        are carried along. The row's Type is one of xray/laser/simultaneous and its
+        Key is one of the current aliases. ``event`` is unused.
+        """
         new_filter = pd.DataFrame({
             'Type': [self.new_filter_type.value],
             'Key': [self.new_filter_key.value],
@@ -171,17 +218,74 @@ class XSpectGUI:
         self.filters_table.value = self.filters_df
     
     def _remove_filter(self, event):
+        """
+        Remove the first selected row from the filters table.
+
+        No-op when nothing is selected; only the first selected row is dropped.
+        Rebuilds ``filters_df`` with a fresh 0..n-1 index and pushes it to the
+        Tabulator. ``event`` is unused.
+        """
         if len(self.filters_table.selection) > 0:
             idx = self.filters_table.selection[0]
             self.filters_df = self.filters_df.drop(idx).reset_index(drop=True)
             self.filters_table.value = self.filters_df
     
     def _log(self, message):
+        """
+        Append a timestamped line to the Analysis Log text area.
+
+        The line is ``"YYYY-mm-dd HH:MM:SS <message>"``; a multi-line message gets
+        one timestamp on its first line only. Nothing is printed to stdout.
+        """
         current = self.log_output.value or ""
         timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
         self.log_output.value = f"{current}{timestamp} {message}\n"
     
     def _run_analysis(self, event):
+        """
+        Run the full XAS pipeline from the current widget values and show results.
+
+        Click handler for the Run Analysis button. Clears the log, results and
+        statistics panes and shows the progress bar, then:
+
+        1. Reads key aliases and filters from the Tabulator widgets' current
+           ``value``. Stops with an error status if the key-alias table is empty;
+           the progress bar stays visible in that case.
+        2. Builds ``XSpect_Analysis.spectroscopy_experiment`` from LCLS Run, Hutch
+           and Experiment ID (this locates the smalldata HDF5 directory and raises
+           if none is found) and a fresh ``XSpect_Controller.XASBatchAnalysis`` kept
+           in ``self.xas``, with ``set_key_aliases`` (which emits a UserWarning
+           whenever an alias is named ``epix``, as in the defaults), one
+           ``add_filter`` per filter row (Value cast to float), and ``scattering``,
+           ``mintime``/``maxtime`` (ps), ``numpoints`` and ``verbose`` taken from
+           the sidebar. With Scattering Mode checked the controller replaces the
+           ``ipm`` data (the normalization) with summed ``epix10k2M/azav_azav``
+           scattering.
+        3. Parses the Run Parser Ranges text with ``run_parser``, which accepts
+           space-separated run numbers and/or inclusive ``a-b`` ranges, so the
+           default ``"44 48"`` means runs 44 and 48, not 44 through 48. Then runs
+           ``primary_analysis_parallel_loop`` with the chosen core count, or
+           ``primary_analysis_loop`` otherwise.
+        4. Replaces the GUI log with the controller's ``status`` /
+           ``status_datetime`` history and appends the wall-clock analysis time.
+        5. Sums the per-run 2D arrays with ``XASVisualization.combine_spectra``
+           (signal keys ``epix_*_time_energy_binned``, normalization keys
+           ``ipm_*_time_energy_binned``, no interpolation), calls
+           ``aggregate_statistics`` and shows ``run_statistics`` as a DataFrame
+           indexed by Run (Total, X-ray Total, Laser Total, and Percent_XES_Hits,
+           which is always 0 for XAS), closes every open Matplotlib figure, draws
+           ``plot_2d_difference_spectrum`` with Color Scale Min/Max (energy in keV
+           on x, time in ps on y), and clamps the y axis to Y-axis Min/Max. The
+           figure is kept in ``self.last_figure`` and shown in ``results_pane``;
+           ``metrics_pane`` gets a small Markdown table (analysis time, number of
+           time points).
+
+        The progress bar only steps through fixed milestones between stages (it
+        sits at 40 for the whole analysis loop); it does not track per-run
+        progress. Any exception is caught: the message and traceback go to the
+        log, the status shows an error, and the progress bar is hidden. Nothing is
+        raised. ``event`` is unused.
+        """
         try:
             # --- (Setup and Validation - Unchanged) ---
             self.progress_bar.visible = True
@@ -318,6 +422,18 @@ class XSpectGUI:
             self.progress_bar.visible = False
     
     def _export_config(self):
+        """
+        Serialize the current GUI settings to JSON for the download button.
+
+        Callback of the "Download Configuration" FileDownload widget (file name
+        ``xas_config.json``). Returns a rewound ``StringIO`` holding an indented
+        JSON object with sections ``experiment`` (lcls_run, hutch, experiment_id,
+        run_ranges), ``key_aliases`` and ``filters`` (the tables' current rows as
+        lists of records), ``time_binning`` (min_time and max_time in ps,
+        num_points), ``analysis_options`` (use_parallel, num_cores,
+        scattering_mode, verbose) and ``visualization`` (vmin, vmax, ylim_min,
+        ylim_max). Nothing in the GUI reads this file back.
+        """
         config = {
             'experiment': {
                 'lcls_run': self.lcls_run.value,
@@ -444,9 +560,25 @@ class XSpectGUI:
         #return main_layout
     
     def view(self):
+        """
+        Return the assembled Panel layout for inline display in a notebook.
+
+        This is the ``Row`` built by ``_create_layout``: it centers a fixed-width
+        (1200 px) Column holding the header, the parameter sidebar and the tabs.
+        """
         return self.layout
     
     def servable(self):
+        """
+        Call ``servable()`` on the layout and return the layout.
+
+        Delegates to ``self.layout.servable()``, which adds the layout to the
+        current Bokeh document when the module runs inside a served session
+        (``panel serve``) and returns the layout itself either way. The module's
+        ``if __name__ == '__main__'`` block calls this, but ``panel serve`` executes
+        scripts under a ``bokeh_app_*`` module name, so that block does not run
+        there.
+        """
         return self.layout.servable()
     def _toggle_num_cores_visibility(self, event):
         """
@@ -458,6 +590,12 @@ class XSpectGUI:
 
 # ===== For Jupyter Notebook Usage =====
 def create_gui():
+    """
+    Build a new XSpectGUI and return its layout for display in a notebook.
+
+    Each call creates an independent GUI with its own widgets; it does not
+    reuse the module-level ``gui`` instance created at import time.
+    """
     gui = XSpectGUI()
     return gui.view()
 

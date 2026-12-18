@@ -19,14 +19,73 @@ plt.rcParams['xtick.direction'] = 'in'
 plt.rcParams['ytick.direction'] = 'in'
 
 class plotting:
+    """
+    Empty placeholder class.
+
+    Defines only a no-op `__init__`, holds no state and is not referenced
+    anywhere in the package; `post_analysis` inherits from
+    `analysis_functions` instead. The `plotting` class in
+    XSpect_Diagnostics is a separate definition with its own methods and
+    is unrelated to this one.
+    """
     def __init__(self):
+        """
+        Create an empty instance.
+
+        Sets no attributes.
+        """
         pass
     
 class analysis_functions:
+    """
+    Stateless building blocks for kinetic modeling of pump-probe traces.
+
+    Provides exponential decays, Heaviside-gated exponentials, Gaussian
+    instrument response functions (IRFs), their numerical and analytical
+    convolutions, and a first-order rate-matrix solver (`kmatsolver`). No
+    method reads or writes instance attributes; the only side effects are
+    the rate-matrix printout of `kmatsolver` (on by default) and the error
+    message `irfconv_ana` prints for a negative width. The time axis `x`,
+    `center` and `sigma` share one unit (ps in practice) and rate constants
+    are in the inverse unit. `x` should be a 1-D ndarray: `expfunc`,
+    `expfunc_heaviside`, the Gaussians and `irfconv_ana` do arithmetic on
+    it directly and raise TypeError for a list. Base class of
+    `post_analysis`.
+    """
     def __init__(self):
+        """
+        Create an instance.
+
+        Sets no attributes; the methods use only their arguments.
+        """
         pass
     
     def expfunc(self, x, k, amp = [], x0 = 0):
+        """
+        Evaluate exponential decays exp(-|k_i| (x - x0)), one column per rate.
+
+        Parameters
+        ----------
+        x : ndarray, 1-D
+            Points at which to evaluate the decays (time). A list raises
+            TypeError.
+        k : float or list of float
+            Rate constant(s), in the inverse unit of `x`. Each value is replaced
+            by its absolute value, so the result is always a decay. A scalar is
+            wrapped in a list. An ndarray is not unpacked but wrapped as a
+            single element, which raises a broadcasting ValueError for more
+            than one rate; pass a list instead.
+        amp : list, optional
+            Accepted but ignored.
+        x0 : float, optional
+            Offset of the decay (default 0).
+
+        Returns
+        -------
+        ndarray, shape (len(x), len(k))
+            Column i is exp(-|k_i| (x - x0)). There is no Heaviside gate, so the
+            values grow without bound for x < x0; see `expfunc_heaviside`.
+        """
         ## returns a vector (or matrix of column vectors, depending on the length of k) containing an exponential decay evalutated over x values x with rate constant(s) k
         if not isinstance(k, list):
             k = [k]
@@ -37,6 +96,35 @@ class analysis_functions:
         return f
     
     def expfunc_heaviside(self, x, k, amp = [], x0 = 0):
+        """
+        Evaluate Heaviside-gated exponential decays, one column per rate.
+
+        Column i is amp_i * exp(-|k_i| (x - x0)) * H(x - x0), with H = 0 for
+        x < x0, 0.5 at x == x0 and 1 for x > x0 (numpy.heaviside with 0.5 at the
+        step).
+
+        Parameters
+        ----------
+        x : ndarray, 1-D
+            Points at which to evaluate the decays (time). A list raises
+            TypeError.
+        k : float, int, list or ndarray
+            Rate constant(s), in the inverse unit of `x`. Absolute values are
+            used, so the result is always a decay.
+        amp : float, int, list or ndarray, optional
+            Amplitude of each decay, same length as `k`. Empty (default) means an
+            amplitude of 1 for every rate, with the dtype of `k`.
+        x0 : float, optional
+            Position of the step and start of the decay (default 0).
+
+        Returns
+        -------
+        ndarray, shape (len(x), len(k))
+            Gated decays as column vectors. The array is always real; when `amp`
+            is complex (the default `amp` is complex for a complex `k`, which is
+            what `kmatsolver` passes in under NumPy 2.5) the values are cast to
+            real with a ComplexWarning.
+        """
         ## returns a vector (or matrix of column vectors) containing an exponential decay with rate constant(s) k multiplied by the heaviside step function (x < 0, y = 0; x = 0, y = 0.5; x > 0, y = 1) evaluated over x
         if isinstance(k, list):
             k = np.array(k)
@@ -58,12 +146,87 @@ class analysis_functions:
         return f
     
     def gaussfunc(self, x, center, sigma):
+        """
+        Unit-height Gaussian exp(-(x - center)^2 / (2 sigma^2)).
+
+        Parameters
+        ----------
+        x : ndarray
+            Points at which to evaluate the Gaussian (a scalar also works). A
+            list raises TypeError.
+        center : float
+            Position of the peak, in the unit of `x`.
+        sigma : float
+            Standard deviation, in the unit of `x`. Not checked for zero.
+
+        Returns
+        -------
+        ndarray
+            Same shape as `x`, with a maximum of 1 at `center`.
+        """
         return np.exp((-(x - center)**2)/(2*sigma**2))
 
     def gaussfunc_norm(self, x, center, sigma):
+        """
+        Area-normalized Gaussian with standard deviation `sigma`.
+
+        Evaluates exp(-(x - center)^2 / (2 sigma^2)) / (sigma sqrt(2 pi)), which
+        integrates to 1 over the real line. Used as the IRF kernel in `irfconv`.
+
+        Parameters
+        ----------
+        x : ndarray
+            Points at which to evaluate the Gaussian (a scalar also works). A
+            list raises TypeError.
+        center : float
+            Position of the peak, in the unit of `x`.
+        sigma : float
+            Standard deviation, in the unit of `x`. Not checked for zero; a
+            negative value flips the sign of the result.
+
+        Returns
+        -------
+        ndarray
+            Same shape as `x`.
+        """
         return (1/(sigma*np.sqrt(2*np.pi)))*np.exp((-(x - center)**2)/(2*sigma**2))
 
     def irfconv(self, x, k, center, sigma, amp = []):
+        """
+        Numerically convolve Heaviside-gated exponentials with a Gaussian IRF.
+
+        The gated decays (step at 0) are evaluated on a fine grid running from
+        min(x) to 1.2 * max(x) in steps of one tenth of the smallest spacing in
+        `x`, FFT-convolved along the time axis with an area-normalized Gaussian
+        centered at `center`, rescaled by the grid spacing, realigned, and
+        linearly interpolated back onto `x`. The result is a decay whose onset
+        sits at `center` and is broadened by the IRF. For sigma == 0 the kernel
+        is a unit impulse at the grid point nearest `center` (no spacing
+        factor), which simply shifts the onset to `center`.
+
+        The realignment uses the number of grid points below zero, so `x` is
+        expected to start at a negative time and extend past zero. `sigma` is
+        not validated; a negative value flips the sign of the kernel.
+
+        Parameters
+        ----------
+        x : array_like, 1-D
+            Time axis on which the result is returned.
+        k : float, int, list or ndarray
+            Rate constant(s), in the inverse unit of `x`. Absolute values are
+            used by `expfunc_heaviside`.
+        center : float
+            Time zero (center of the Gaussian IRF), in the unit of `x`.
+        sigma : float
+            Standard deviation of the IRF, in the unit of `x`.
+        amp : float, int, list or ndarray, optional
+            Amplitude per rate constant; default 1 for each.
+
+        Returns
+        -------
+        ndarray, shape (len(x), len(k))
+            IRF-convolved decays as column vectors.
+        """
         
         ## numerical convolution between heaviside*exponential and gaussian IRF
         
@@ -112,6 +275,40 @@ class analysis_functions:
         return C_interp
     
     def irfconv_ana(self, x, k, center, sigma, amp = []):
+        """
+        Analytically convolve Heaviside-gated exponentials with a Gaussian IRF.
+
+        For sigma > 0, column i is
+
+            (amp_i / 2) exp(-k_i (x - center)) exp((k_i sigma)^2 / 2)
+                * (1 + erf((x - center - k_i sigma^2) / (sqrt(2) sigma))),
+
+        the closed form of exp(-k_i t) H(t) convolved with a unit-area Gaussian
+        of width `sigma` centered at `center`. For sigma == 0 this falls back to
+        `expfunc_heaviside(x, k, amp, x0=center)`. For sigma < 0 an error message
+        is printed and None is returned.
+
+        Parameters
+        ----------
+        x : ndarray, 1-D
+            Time axis. A list raises TypeError.
+        k : float, int, list or ndarray
+            Rate constant(s), in the inverse unit of `x`; absolute values are
+            used.
+        center : float
+            Time zero (center of the IRF), in the unit of `x`.
+        sigma : float
+            Standard deviation of the IRF, in the unit of `x`.
+        amp : float, int, list or ndarray, optional
+            Amplitude per rate constant; default 1 for each.
+
+        Returns
+        -------
+        ndarray, shape (len(x), len(k)) or None
+            IRF-convolved decays as column vectors. The exponential factors are
+            evaluated directly, so large k * sigma or very negative x - center
+            can overflow (inf or nan values).
+        """
         
         ## returns analytical convolution between heaviside*exponential and gaussian
         
@@ -145,6 +342,53 @@ class analysis_functions:
         return f
     
     def kmatsolver(self, kmatrix, x, k, X0, center, sigma, irf_option = 'numerical', printopt = True):
+        """
+        Solve a first-order kinetic scheme from its rate matrix by eigenanalysis.
+
+        Follows Berberan-Santos and Martinho, J. Chem. Ed. 1990, 67, 375: for
+        dX/dt = K X with K built from the rate constants, the populations are a
+        linear combination of exponentials in the eigenvalues of K, weighted by
+        the eigenvectors and the initial populations. The exponentials are
+        evaluated with the chosen IRF treatment and recombined into
+        population-versus-time curves.
+
+        Parameters
+        ----------
+        kmatrix : callable
+            Maps the rate-constant array `k` to the (n, n) rate matrix K for n
+            species, e.g. ``lambda k: np.array([(-k[0], 0), (k[0], -k[1])])``.
+            A 1-D result of length one is promoted to (1, 1).
+        x : ndarray, 1-D
+            Time axis. A list only works with irf_option='numerical'.
+        k : float, int, list or ndarray
+            Rate constants passed to `kmatrix`, in the inverse unit of `x`.
+        X0 : list or ndarray
+            Initial population of each species (length n). With one species the
+            weights are inv(V) * X0, otherwise inv(V) @ X0, with V the
+            eigenvector matrix.
+        center : float
+            Time zero (IRF center), in the unit of `x`.
+        sigma : float
+            IRF standard deviation, in the unit of `x`.
+        irf_option : {'numerical', 'analytical', 'none'}, optional
+            Use `irfconv` (default), `irfconv_ana`, or `expfunc_heaviside`. With
+            'none' the step is placed at x = 0 and `center` and `sigma` are
+            ignored. Any other value prints a message and then raises
+            UnboundLocalError because no exponentials were evaluated.
+        printopt : bool, optional
+            Print the rate matrix (default True). Set False inside fitting loops.
+
+        Returns
+        -------
+        ndarray, shape (len(x), n)
+            Column i is the population of species i versus time. The
+            exponentials use the absolute values of the eigenvalues, so the
+            (negative) eigenvalues of a proper rate matrix give decays. The dtype
+            follows `numpy.linalg.eig`: when it returns complex arrays (NumPy 2.5
+            always does, even for real eigenvalues) the result is complex with
+            zero imaginary parts, and a ComplexWarning is emitted while the
+            exponentials are evaluated.
+        """
         
         ## Berberan-Santos, M. N. and Martinho, J. M. G. The integration of kinetic rate equations by matrix methods. J. Chem. Ed. 1990, 67, 375
         
@@ -204,7 +448,32 @@ class analysis_functions:
         return Xt 
     
 class post_analysis(analysis_functions):
+    """
+    Post-processing toolkit for binned pump-probe spectra.
+
+    Builds on `analysis_functions` and adds three groups of methods:
+
+    * noise and signal-to-noise diagnostics on a completed `BatchAnalysis`
+      (`noise_floor`, `snr_window`, `snr_vs_scans`), which read the
+      `<roi>_energy` axis of the first analyzed run, `time_bins` (ps) and
+      the combined `<roi>_summed_difference_normalized`,
+      `<roi>_summed_difference_normalized_std` and
+      `<roi>_summed_laser_off_normalized` arrays produced by `combine_runs`;
+    * singular value decomposition plotting and rank-truncated filtering of
+      a 2-D time-by-energy array (`svdplot`, `svdreconstruct`);
+    * target (global kinetic) analysis by variable projection
+      (`parse_theta`, `construct_theta`, `read_theta`, `varproj`,
+      `targetobjective`, `targetanalysis_run`).
+
+    Instances hold no state; every result is returned, not stored on self.
+    """
     def __init__(self):
+        """
+        Create an instance.
+
+        Sets no attributes and does not call the base-class initializer (which
+        also sets none).
+        """
         pass
 
     def _energy_window_indices(self, energy, energy_window):
@@ -272,6 +541,20 @@ class post_analysis(analysis_functions):
         lo, hi = self._energy_window_indices(energy, energy_window)
 
         def fetch(key):
+            """
+            Look up a combined ROI array by key suffix.
+
+            Parameters
+            ----------
+            key : str
+                Suffix appended to `roi`, e.g. '_summed_difference_normalized'.
+
+            Returns
+            -------
+            ndarray or None
+                ``combined[roi + key]`` when a `combined` dict was given, otherwise
+                the attribute ``roi + key`` of `experiment`; None if absent.
+            """
             if combined is not None:
                 return combined.get(roi + key)
             return getattr(experiment, roi + key, None)
@@ -461,6 +744,42 @@ class post_analysis(analysis_functions):
                 'noise_sqrtn': noise[0] * np.sqrt(shots[0] / shots)}
 
     def svdplot(self, xval, yval, data, ncomp, figdim=(8,4), xlims = None, results = False):
+        """
+        Plot the leading singular vectors and singular values of a 2-D dataset.
+
+        Computes ``U, S, V = numpy.linalg.svd(data)`` and draws three panels:
+        the first `ncomp` left singular vectors against `xval`, a log-scale
+        scree plot of the first `ncomp` singular values, and the first `ncomp`
+        right singular vectors (rows of V) against `yval`. Successive vectors
+        are offset downward by 1.5 times the largest absolute value among the
+        plotted components, and the y ticks are labeled with the component
+        number (1-based).
+
+        Parameters
+        ----------
+        xval : array_like, 1-D
+            Axis for the rows of `data` (length data.shape[0]), e.g. time in ps.
+        yval : array_like, 1-D
+            Axis for the columns of `data` (length data.shape[1]), e.g. energy.
+        data : ndarray, shape (len(xval), len(yval))
+            Matrix to decompose.
+        ncomp : int
+            Number of components to plot.
+        figdim : tuple of float, optional
+            Figure size in inches (default (8, 4)).
+        xlims : list of float, optional
+            x-limits for the left-singular-vector panel; defaults to the full
+            range of `xval`. No limits are applied to the right-vector panel.
+        results : bool, optional
+            If True, return the decomposition and skip the figure entirely.
+
+        Returns
+        -------
+        None or tuple of ndarray
+            Nothing when plotting; ``(U, S, V)`` from `numpy.linalg.svd` (full
+            matrices, V holding the right singular vectors as rows) when
+            `results` is True.
+        """
         U, S, V = np.linalg.svd(data)
 
         if results == True:
@@ -510,6 +829,26 @@ class post_analysis(analysis_functions):
         #ax[2].set_xlim([min(yval), max(yval)])
         
     def svdreconstruct(self, data, ncomp):
+        """
+        Rank-truncated SVD reconstruction (filtering) of a 2-D dataset.
+
+        Computes the SVD of `data` and rebuilds it from the first `ncomp`
+        components, ``U[:, :ncomp] @ diag(S[:ncomp]) @ V[:ncomp, :]``, which
+        discards the lower-ranked (typically noise) components. Prints the
+        number of components used.
+
+        Parameters
+        ----------
+        data : ndarray, 2-D
+            Matrix to filter, e.g. a time-by-energy difference spectrum.
+        ncomp : int
+            Number of singular components to keep.
+
+        Returns
+        -------
+        ndarray
+            Reconstructed matrix with the same shape as `data`.
+        """
         U, S, V = np.linalg.svd(data)
 
         data_reconstruct = U[:,0:ncomp]@np.diag(S[0:ncomp])@V[0:ncomp,:]
@@ -519,17 +858,72 @@ class post_analysis(analysis_functions):
         return data_reconstruct
     
     def parse_theta(self, k = [], center = [], sigma = [], amplitudes = []):
+        """
+        Bundle fit-parameter lists into the dict used to pack and unpack theta.
+
+        Parameters
+        ----------
+        k : list, optional
+            Rate constants (inverse time).
+        center : list, optional
+            IRF time zero.
+        sigma : list, optional
+            IRF standard deviation.
+        amplitudes : list, optional
+            Amplitudes. Carried through `read_theta` but not used by `varproj`
+            or `targetanalysis_run`.
+
+        Returns
+        -------
+        dict
+            ``{'k': k, 'center': center, 'sigma': sigma, 'amplitudes': amplitudes}``
+            holding the given objects themselves (no copies); the key order
+            fixes the layout of the flat parameter vector.
+        """
         theta_parser = {'k': k, 'center': center, 'sigma': sigma, 'amplitudes': amplitudes}
 
         return theta_parser
 
     def construct_theta(self, theta_parser):
+        """
+        Flatten a parser dict into the 1-D parameter vector for least_squares.
+
+        Parameters
+        ----------
+        theta_parser : dict
+            Output of `parse_theta`; every value must be a list, since they are
+            joined by list concatenation.
+
+        Returns
+        -------
+        ndarray, 1-D
+            The lists concatenated in dict order: k, center, sigma, amplitudes.
+        """
         theta = []
         for count, key in enumerate(list(theta_parser.keys())):
             theta = theta + theta_parser[key]
         return np.array(theta)
 
     def read_theta(self, theta, theta_parser):
+        """
+        Split a flat parameter vector back into k, center, sigma, amplitudes.
+
+        The block lengths are taken from the lengths of the corresponding
+        entries in `theta_parser`, so the layout must match `construct_theta`.
+
+        Parameters
+        ----------
+        theta : ndarray, 1-D
+            Flat parameter vector, e.g. ``res_lsq.x``.
+        theta_parser : dict
+            Output of `parse_theta` defining how many values each key holds.
+
+        Returns
+        -------
+        dict
+            New `parse_theta` dict whose values are slices (views) of `theta`,
+            so modifying them in place also modifies `theta`.
+        """
 
         k_guess = []
         center_guess = []
@@ -551,6 +945,42 @@ class post_analysis(analysis_functions):
         return parsed
     
     def varproj(self, kmatrix, x, k, X0, center, sigma, data):
+        """
+        Variable projection: fit spectra for fixed kinetics by pseudo-inverse.
+
+        Builds the population matrix C with `kmatsolver` (numerical IRF
+        convolution, no printing), then solves data ~ C @ Et linearly with the
+        Moore-Penrose pseudo-inverse, ``Et = pinv(C) @ data``, and forms the
+        model ``SimA = C @ Et``. All three outputs share the dtype of C, so they
+        are complex-valued (zero imaginary part) whenever `kmatsolver` returns
+        complex arrays, as it does under NumPy 2.5.
+
+        Parameters
+        ----------
+        kmatrix : callable
+            Rate-matrix builder, see `kmatsolver`.
+        x : array_like, 1-D
+            Time axis of the rows of `data`.
+        k : list or ndarray
+            Rate constants (inverse time).
+        X0 : list or ndarray
+            Initial population of each species.
+        center : float or length-1 ndarray
+            IRF time zero.
+        sigma : float or length-1 ndarray
+            IRF standard deviation.
+        data : ndarray, shape (len(x), n_energy)
+            Measured spectra, time along rows.
+
+        Returns
+        -------
+        C : ndarray, shape (len(x), n_species)
+            Population of each species versus time.
+        E : ndarray, shape (n_energy, n_species)
+            Species-associated spectra, one column per species (transpose of Et).
+        SimA : ndarray, shape (len(x), n_energy)
+            Model dataset ``C @ Et``.
+        """
         C = self.kmatsolver(kmatrix, x, k, X0, center, sigma, printopt = False)
 
         C_inv = np.linalg.pinv(C)
@@ -562,6 +992,33 @@ class post_analysis(analysis_functions):
         return C, np.transpose(Et), SimA
 
     def targetobjective(self, theta, x, kmatrix, X0, theta_parser, data):
+        """
+        Residual vector for `scipy.optimize.least_squares` in target analysis.
+
+        Unpacks `theta` with `read_theta`, runs `varproj` with the current k,
+        center and sigma (the 'amplitudes' block is ignored and `X0` is held
+        fixed), and returns the flattened residual.
+
+        Parameters
+        ----------
+        theta : ndarray, 1-D
+            Flat parameter vector laid out by `construct_theta`.
+        x : array_like, 1-D
+            Time axis.
+        kmatrix : callable
+            Rate-matrix builder, see `kmatsolver`.
+        X0 : list or ndarray
+            Initial populations (not fitted).
+        theta_parser : dict
+            Layout dict from `parse_theta`.
+        data : ndarray, shape (len(x), n_energy)
+            Measured spectra.
+
+        Returns
+        -------
+        ndarray, 1-D
+            ``(data - SimA).ravel()``, of length data.size.
+        """
         theta_dict = self.read_theta(theta, theta_parser)
         C_guess, DAS, SimA = self.varproj(kmatrix, x, theta_dict['k'], X0, theta_dict['center'], theta_dict['sigma'], data)
 
@@ -572,6 +1029,72 @@ class post_analysis(analysis_functions):
         return resl
 
     def targetanalysis_run(self, data, x, kmatrix, k_in, center_in, sigma_in, X0_in, y = [], bounds_dict = None):
+        """
+        Fit a target kinetic model to time-by-energy data and plot the result.
+
+        Packs `k_in`, `center_in` and `sigma_in` into a parameter vector (no
+        amplitude parameters), bounds it, and minimizes `targetobjective` with
+        ``scipy.optimize.least_squares(method='trf')``; the spectra are solved
+        linearly at every step by `varproj`. Afterwards it prints the fitted
+        parameters and the cost, plots the fitted populations against `x` and
+        the evolution-associated spectra (EAS) against `y`, and attaches
+        Jacobian-based uncertainties to the result.
+
+        Default bounds, one pair per parameter: k in [0, inf), center in
+        (-inf, inf), sigma in [0, inf). A custom `bounds_dict` has the form
+        ``{'lb': {'k': [...], 'center': [...], 'sigma': [...]}, 'ub': {...}}``;
+        its lists are concatenated in the key order of ``bounds_dict['lb']``,
+        which must match the k, center, sigma layout.
+
+        The fitted rate constants are sorted into descending order in place
+        before `C_fit` and `E_fit` are computed, so those use the sorted
+        assignment of rates to `kmatrix` positions, which is not necessarily
+        the assignment the optimizer converged to. Because `read_theta` returns
+        views, the sort also reorders the k block of ``res_lsq.x`` (and hence
+        the centers of ``res_lsq.ci``), while ``res_lsq.se`` and the
+        half-widths of ``res_lsq.ci`` keep the optimizer's original parameter
+        order.
+
+        When `kmatsolver` returns complex arrays (it does under NumPy 2.5, see
+        there), the residuals and hence ``res_lsq.fun``, ``res_lsq.cost``, `se`,
+        `ci`, `C_fit` and `E_fit` are complex-valued with zero imaginary parts.
+
+        Parameters
+        ----------
+        data : ndarray, shape (len(x), n_energy)
+            Measured spectra, time along rows.
+        x : array_like, 1-D
+            Time axis.
+        kmatrix : callable
+            Rate-matrix builder, see `kmatsolver`.
+        k_in : list of float
+            Initial guess for the rate constants (inverse time).
+        center_in : list of float
+            Initial guess for the IRF time zero (one element).
+        sigma_in : list of float
+            Initial guess for the IRF standard deviation (one element).
+        X0_in : list or ndarray
+            Initial population of each species; held fixed.
+        y : ndarray, optional
+            Energy axis for the EAS panel. If an ndarray, the spectra are
+            plotted against it; if empty or None, against index; any other
+            non-empty value leaves the panel blank.
+        bounds_dict : dict, optional
+            Lower and upper bounds as described above; None uses the defaults.
+
+        Returns
+        -------
+        res_lsq : scipy.optimize.OptimizeResult
+            The least-squares result with two added attributes: `se`, the
+            standard error of each parameter from ``inv(J.T @ J) * rmse**2``
+            with rmse = ||residual|| / sqrt(n_residuals - n_parameters), and
+            `ci`, a (2, n_parameters) array of 95% Student-t confidence bounds
+            ``[x - delta, x + delta]``.
+        C_fit : ndarray, shape (len(x), n_species)
+            Fitted population of each species versus time.
+        E_fit : ndarray, shape (n_energy, n_species)
+            Fitted evolution-associated spectra, one column per species.
+        """
         
         theta_dict = self.parse_theta(k = k_in, center = center_in, sigma = sigma_in)
         theta_in = self.construct_theta(theta_dict)

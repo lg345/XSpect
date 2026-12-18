@@ -30,6 +30,13 @@ TIMEOUT = 300
 
 @pytest.fixture(scope="module")
 def data_dir(tmp_path_factory):
+    """
+    Module-scoped temporary directory with synthetic smalldata for runs 1 and 2.
+
+    Each run is 1200 shots written by legacy_synthetic.write_run. Every test that
+    takes the `experiment` fixture reads these same two files; the virtual-dataset
+    tests and the pure unit tests do not use them.
+    """
     d = tmp_path_factory.mktemp("smalldata")
     for run in (1, 2):
         S.write_run(d, run)
@@ -38,15 +45,32 @@ def data_dir(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def experiment(data_dir):
+    """Module-scoped spectroscopy_experiment pointed at data_dir instead of S3DF."""
     return S.make_experiment(data_dir)
 
 
 def no_batch_errors(controller):
+    """
+    Status lines of `controller` that record a failed or timed-out shot batch.
+
+    primary_analysis_parallel_range never raises for a batch; it logs
+    'Error in processing ...' or '... timed out' and drops the batch, so an empty
+    list means every submitted batch came back.
+    """
     # primary_analysis_parallel_range turns batch exceptions into status lines
     return [s for s in controller.status if s.startswith("Error in processing") or "timed out" in s]
 
 
 def xes_controller(cache_dir):
+    """
+    Time-resolved XES controller (XESBatchAnalysisRotation) for runs 1 and 2.
+
+    Uses the synthetic key aliases, loads epix_2/ROI_area as 'epix' with two column
+    ROIs ([0, 10] and [15, 25]) kept separate, ten 1 ps time bins from -1 to 8 ps,
+    an ADU cutoff of 0.5, a 1 degree rotation of ROI 2, a LiNbO3/Ge crystal
+    geometry per ROI, ipm > 1e3 filters on the xray and simultaneous masks, and
+    writes run caches under `cache_dir`.
+    """
     xes = C.XESBatchAnalysisRotation()
     xes.set_key_aliases(S.KEYS, S.NAMES)
     xes.key_epix = ["epix_2/ROI_area"]
@@ -68,6 +92,13 @@ def xes_controller(cache_dir):
 
 
 def scanvar_controller(cache_dir, ipm_threshold):
+    """
+    Scanvar XES controller (ScanAnalysis_1D_XES) for runs 1 and 2.
+
+    Same aliases, epix key, ROIs and ADU cutoff as xes_controller but no time axis
+    or crystal geometry; both ipm filters use `ipm_threshold` as their minimum, and
+    run caches go under `cache_dir`.
+    """
     sc = C.ScanAnalysis_1D_XES()
     sc.set_key_aliases(S.KEYS, S.NAMES)
     sc.key_epix = ["epix_2/ROI_area"]
@@ -83,6 +114,15 @@ def scanvar_controller(cache_dir, ipm_threshold):
 
 
 def xas_controller(cls):
+    """
+    Instance of XAS controller class `cls` set up for the synthetic data.
+
+    Aliases XAS_KEYS/XAS_NAMES (the XES aliases plus epix_2/ROI_0_sum as 'epix'),
+    ipm rather than scattering as the normalization channel, ipm > 1e3 filters on
+    the xray and simultaneous masks, and runs 1 and 2. No time or energy axis is
+    set here: the tests set one, or rely on the class default time axis or on the
+    run's mono setpoints.
+    """
     xas = cls()
     xas.set_key_aliases(S.XAS_KEYS, S.XAS_NAMES)
     xas.scattering = False
@@ -93,6 +133,11 @@ def xas_controller(cls):
 
 
 def test_every_controller_constructs():
+    """
+    Every BatchAnalysis subclass defined in XSpect_Controller (at least ten are
+    expected) can be instantiated with no arguments, so no merged branch left a
+    controller with a broken __init__.
+    """
     classes = [c for _, c in inspect.getmembers(C, inspect.isclass)
                if c.__module__ == C.__name__ and issubclass(c, C.BatchAnalysis)]
     assert len(classes) >= 10
@@ -101,6 +146,10 @@ def test_every_controller_constructs():
 
 
 def test_ccm_names_are_gone_from_xas_controllers():
+    """
+    The xcs101632226 rename is complete: XASBatchAnalysis_1D_energy exists and the
+    old XASBatchAnalysis_1D_ccm name is not kept as an alias.
+    """
     assert hasattr(C, "XASBatchAnalysis_1D_energy")
     assert not hasattr(C, "XASBatchAnalysis_1D_ccm")
 
@@ -110,17 +159,36 @@ def test_ccm_names_are_gone_from_xas_controllers():
 
 @pytest.fixture(scope="module")
 def xes_one_pass(experiment, tmp_path_factory):
+    """
+    Module-scoped XES controller after one parallel pass over runs 1 and 2.
+
+    Runs primary_analysis_parallel_range with 400-shot batches on CORES workers
+    (six batches in all), caching to its own directory; the read-only tests below
+    share its analyzed_runs and combined epix_ROI_*_summed_* results.
+    """
     xes = xes_controller(tmp_path_factory.mktemp("cache_one_pass"))
     xes.primary_analysis_parallel_range(CORES, experiment, increment=400, tasktimeout=TIMEOUT)
     return xes
 
 
 def test_xes_parallel_range_runs_all_batches(xes_one_pass):
+    """
+    All six 400-shot batches (2 runs x 1200 shots) come back without an error or
+    timeout status line, so the shape and value checks that follow are not run on a
+    partial result.
+    """
     assert no_batch_errors(xes_one_pass) == []
     assert len(xes_one_pass.analyzed_runs) == 6  # 2 runs x 1200 shots / 400
 
 
 def test_xes_combined_outputs(xes_one_pass):
+    """
+    For both ROIs the combined normalized difference and its error are
+    (time bins, ROWS) arrays; the difference is finite, the error is nonnegative
+    where finite and strictly positive on rows 15-24 where the emission line sits,
+    and the per-ROI energy axis has one entry per row, so the error propagation
+    keeps the line's shot statistics.
+    """
     for roi in ("epix_ROI_1", "epix_ROI_2"):
         diff = getattr(xes_one_pass, roi + "_summed_difference_normalized")
         err = getattr(xes_one_pass, roi + "_summed_difference_normalized_std")
@@ -135,6 +203,12 @@ def test_xes_combined_outputs(xes_one_pass):
 
 
 def test_xes_pump_signal_only_after_t0(xes_one_pass):
+    """
+    The significance |diff|/err of the ROI 1 difference exceeds 10 after t0, where
+    the synthetic data adds a line at row 24 for pumped shots, and stays below 6
+    before it, so the signal lands at the right delays and the errors are not
+    underestimated.
+    """
     # synthetic data adds a line at row 24 for laser-on shots at positive delay
     diff = xes_one_pass.epix_ROI_1_summed_difference_normalized
     err = xes_one_pass.epix_ROI_1_summed_difference_normalized_std
@@ -145,6 +219,12 @@ def test_xes_pump_signal_only_after_t0(xes_one_pass):
 
 
 def test_xes_errors_do_not_depend_on_batching(experiment, tmp_path_factory):
+    """
+    The median ratio of the ROI 1 laser-on error and normalized-difference std
+    between 300-shot batches and 1200-shot batches (one per run) lies within 15% of
+    1, so pooling the batch statistics no longer scales the errors with the batch
+    count the way adding batch sigmas in quadrature did.
+    """
     # combine_runs used to add batch sigmas in quadrature, so errors scaled with
     # the number of batches; after pool_batch_statistics they should not
     results = {}
@@ -160,6 +240,12 @@ def test_xes_errors_do_not_depend_on_batching(experiment, tmp_path_factory):
 
 
 def test_xes_run_cache_round_trip(experiment, tmp_path):
+    """
+    A second primary_analysis_cached pass reuses both run caches, logs 'Every
+    requested run was already cached.' and reproduces the first pass exactly, while
+    a controller with a finer time axis gets an unusable cache_entry_status whose
+    reason names time_bins.
+    """
     first = xes_controller(tmp_path)
     first.primary_analysis_cached(CORES, experiment, 400, tasktimeout=TIMEOUT)
     assert no_batch_errors(first) == []
@@ -184,6 +270,12 @@ def test_xes_run_cache_round_trip(experiment, tmp_path):
 
 
 def test_scanvar_filters_are_applied(experiment, tmp_path):
+    """
+    The scanvar controller bins onto the run's scan setpoints (one ipm value per
+    setpoint, scanvar_bins equal to SCAN_SETPOINTS) and raising the ipm cut from 1e3
+    to 1.2e4 keeps 20-40% of the binned shots, as expected for ipm uniform on
+    [5e3, 1.5e4], so the filters act on what is binned.
+    """
     counts = {}
     for threshold in (1.0e3, 1.2e4):
         sc = scanvar_controller(tmp_path / ("t%d" % threshold), threshold)
@@ -199,6 +291,11 @@ def test_scanvar_filters_are_applied(experiment, tmp_path):
 
 
 def test_reduce_det_scanvar_takes_1d_keys():
+    """
+    reduce_det_scanvar bins a 1D key (ipm) into per-bin sums and counts, and a shot
+    with index -1 (outside the setpoints) is skipped rather than wrapped into the
+    last bin, which np.add.at used to do silently.
+    """
     run = type("Run", (), {"update_status": lambda self, msg: None})()
     run.ipm = np.arange(6, dtype=float)
     run.idx = np.array([0, 0, 1, 1, 2, -1])
@@ -214,6 +311,12 @@ def test_reduce_det_scanvar_takes_1d_keys():
 
 
 def test_xas_1d_energy_recovers_edge(experiment):
+    """
+    The 1D energy controller (XASBatchAnalysis_1D_energy) bins onto the unique mono
+    setpoints and its laser-off epix/ipm ratio reproduces the synthetic edge (0.2 +
+    sigmoid at 7.12 keV, 2 eV scale) to 0.2%, so the XAS path still works end to
+    end after the ccm -> energy rename.
+    """
     xas = xas_controller(C.XASBatchAnalysis_1D_energy)
     xas.primary_analysis_loop(experiment)
     r = xas.analyzed_runs[0]
@@ -223,6 +326,10 @@ def test_xas_1d_energy_recovers_edge(experiment):
 
 
 def test_xas_1d_time_runs(experiment):
+    """
+    XASBatchAnalysis_1D_time runs on the synthetic data and bins the laser-on epix
+    signal onto its default 240-point time axis, one value per time bin.
+    """
     xas = xas_controller(C.XASBatchAnalysis_1D_time)
     xas.primary_analysis_loop(experiment)
     r = xas.analyzed_runs[0]
@@ -231,6 +338,14 @@ def test_xas_1d_time_runs(experiment):
 
 @pytest.fixture(scope="module")
 def xas_2d(experiment):
+    """
+    Module-scoped 2D (time x energy) XAS analysis plus its XASVisualization.
+
+    XASBatchAnalysis with five 2 ps time bins from -1 to 7 ps over runs 1 and 2,
+    followed by XASVisualization.combine_spectra, which sums the laser-on/off epix
+    and ipm planes over runs into summed_laser_on/off and summed_norm_on/off on the
+    controller. Returns (controller, visualization).
+    """
     xas = xas_controller(C.XASBatchAnalysis)
     xas.time_bins = np.arange(-1.0, 9.0, 2.0)
     xas.primary_analysis_loop(experiment)
@@ -243,6 +358,12 @@ def xas_2d(experiment):
 
 
 def test_xas_2d_difference_plot(xas_2d):
+    """
+    plot_2d_difference_spectrum stores difference_spectrum, shaped (time bins,
+    energy bins), together with laser_on_spectrum and the time-pooled 1D
+    laser_off_spectrum on the controller, with difference = on - off, so the arrays
+    behind the contour plot can be checked numerically.
+    """
     xas, v = xas_2d
     v.plot_2d_difference_spectrum(xas)
     assert xas.difference_spectrum.shape == (len(xas.time_bins), len(xas.energy_bins))
@@ -251,6 +372,11 @@ def test_xas_2d_difference_plot(xas_2d):
 
 
 def test_xas_2d_alldarks_matches_pooled_dark(xas_2d):
+    """
+    alldarks=True yields the same difference spectrum as the default because the
+    laser-off reference is already pooled over time bins; the kb implementation
+    subtracted a single number instead.
+    """
     # the kb implementation subtracted a single number; the dark is already pooled
     # over time bins, so alldarks must give the same spectrum
     xas, v = xas_2d
@@ -261,6 +387,11 @@ def test_xas_2d_alldarks_matches_pooled_dark(xas_2d):
 
 
 def test_xas_plots_accept_pre_rename_objects(xas_2d):
+    """
+    plot_2d_difference_spectrum accepts an object carrying the pre-rename ccm_bins
+    attribute instead of energy_bins, so analyses pickled before xcs101632226 can
+    still be plotted.
+    """
     xas, v = xas_2d
     old = type("OldAnalysis", (), {})()
     for name in ("summed_laser_on", "summed_laser_off", "summed_norm_on", "summed_norm_off", "time_bins"):
@@ -274,6 +405,16 @@ def test_xas_plots_accept_pre_rename_objects(xas_2d):
 
 
 def write_joined_run(directory, run=7, parts=3, shots_per_part=50):
+    """
+    Write an LCLS-II style joined smalldata run assembled from part files.
+
+    Writes `parts` files named <EXPERIMENT_ID>_Run%04d_part%d.h5 in `directory`,
+    each holding `shots_per_part` shots of lightStatus/xray (all 1),
+    lightStatus/laser (alternating 0/1), ipm4/sum (normal, mean 1e4) and a
+    (shots, 4) epix_2/ROI_0_sum, then the run file (legacy_synthetic.run_path)
+    whose datasets are h5py virtual datasets stacking the parts along axis 0 by
+    relative file name. Returns the full arrays keyed by dataset name.
+    """
     rng = np.random.default_rng(0)
     data = {"lightStatus/xray": np.ones(parts * shots_per_part, dtype=np.int64),
             "lightStatus/laser": (np.arange(parts * shots_per_part) % 2).astype(np.int64),
@@ -298,6 +439,13 @@ def write_joined_run(directory, run=7, parts=3, shots_per_part=50):
 
 
 def test_virtual_read_plan_and_fallback(tmp_path):
+    """
+    _plan_virtual_read maps a joined run onto its part files with inclusive row
+    bounds, _read_sources reassembles a 2D key part by part, read_virtual_parallel
+    matches the data where fork is available (and returns {} where it is not), and
+    the model spectroscopy_run reads the right 150 shots through either path, so
+    the parallel read returns the same data as the serial one.
+    """
     data = write_joined_run(tmp_path)
     path = S.run_path(tmp_path, 7)
     with h5py.File(path, "r") as fh:
@@ -325,6 +473,10 @@ def test_virtual_read_plan_and_fallback(tmp_path):
 
 
 def test_virtual_read_skips_plain_datasets(tmp_path):
+    """
+    _plan_virtual_read returns None for a plain (non-virtual) dataset, so ordinary
+    single-file smalldata runs keep taking the serial read path.
+    """
     S.write_run(tmp_path, 3, n=20)
     with h5py.File(S.run_path(tmp_path, 3), "r") as fh:
         assert model_run._plan_virtual_read(fh, "ipm4/sum") is None
@@ -334,6 +486,14 @@ def test_virtual_read_skips_plain_datasets(tmp_path):
 
 
 def rixs_controller(cls, cache_dir):
+    """
+    RIXS controller of class `cls` for runs 1 and 2 on the synthetic data.
+
+    Same aliases, epix key, column ROIs, ADU cutoff, ROI 2 rotation, crystal
+    geometry and ipm filters as xes_controller, with run caches under `cache_dir`.
+    No time or energy axis is set, so the run's mono setpoints supply the
+    incident-energy axis unless a test sets one.
+    """
     rixs = cls()
     rixs.set_key_aliases(S.KEYS, S.NAMES)
     rixs.key_epix = ["epix_2/ROI_area"]
@@ -354,6 +514,12 @@ def rixs_controller(cls, cache_dir):
 
 
 def test_rixs_2d_batches_share_the_run_energy_axis_and_combine(experiment, tmp_path):
+    """
+    Each 600-shot RIXSBatchAnalysis_2D batch is binned onto the whole run's 11 mono
+    setpoints although it sees only part of the energy scan, so all four batches
+    share the (time, energy, pixel) shape and combine_rixs_batches can sum them into
+    epix_ROI_1_summed_laser_on with a matching laser-off error.
+    """
     # a 600-shot batch sees only part of the 11-step energy scan; every batch must
     # still be binned onto the whole run's setpoints so the batches can be summed
     rixs = rixs_controller(C.RIXSBatchAnalysis_2D, tmp_path)
@@ -374,6 +540,12 @@ def test_rixs_2d_batches_share_the_run_energy_axis_and_combine(experiment, tmp_p
 
 
 def test_rixs_1d_runs_without_a_time_axis(experiment):
+    """
+    RIXSBatchAnalysis_1D processes a whole run with no time axis set, producing
+    (energy bins, pixels) planes and no time_bins attribute, and the laser-on
+    bincount sums to more than 40% of the run's 1200 shots, so the shots are
+    really being binned.
+    """
     rixs = rixs_controller(C.RIXSBatchAnalysis_1D, "unused")
     f = rixs.primary_analysis(experiment, 1)
     assert f.epix_ROI_1_simultaneous_laser_reduced_energy_binned.shape == (len(S.ENERGY_SETPOINTS), S.ROWS)
@@ -384,6 +556,11 @@ def test_rixs_1d_runs_without_a_time_axis(experiment):
 
 
 def test_rixs_scattering_normalization_no_longer_crashes_on_a_name_error(experiment):
+    """
+    With scattering=True on a file that lacks epix10k2M/azav_azav, the batch error
+    returned by primary_analysis_range is h5py's missing-key message ('component
+    not found') rather than the NameError the scattering branch used to raise.
+    """
     rixs = rixs_controller(C.RIXSBatchAnalysis_2D, "unused")
     rixs.time_bins = np.arange(-1.0, 9.0, 2.0)
     rixs.scattering = True
@@ -393,6 +570,12 @@ def test_rixs_scattering_normalization_no_longer_crashes_on_a_name_error(experim
 
 
 def test_static_xas_matches_the_1d_energy_controller(experiment):
+    """
+    XASBatchAnalysis.primary_analysis_static produces exactly the energy-binned
+    epix and ipm sums and the laser-off bincount that XASBatchAnalysis_1D_energy
+    produces for run 1, so the static method is a faithful stand-in for the 1D
+    energy controller.
+    """
     static = xas_controller(C.XASBatchAnalysis).primary_analysis_static(experiment, 1)
     energy = xas_controller(C.XASBatchAnalysis_1D_energy)
     energy.primary_analysis_loop(experiment)
@@ -403,12 +586,23 @@ def test_static_xas_matches_the_1d_energy_controller(experiment):
 
 
 def test_missing_time_axis_raises_a_clear_error(experiment):
+    """
+    XASBatchAnalysis.primary_analysis_loop with no time_bins and no mintime/maxtime
+    plus numpoints or time_step raises a ValueError that names time_bins instead of
+    failing deep inside the binning.
+    """
     xas = xas_controller(C.XASBatchAnalysis)
     with pytest.raises(ValueError, match="time_bins"):
         xas.primary_analysis_loop(experiment)
 
 
 def test_shot_batches_cover_every_shot(experiment, tmp_path):
+    """
+    500-shot batches of a 1200-shot run cover [0, 500), [500, 1000) and
+    [1000, 1200), and their summed time-binned spectra and bincounts equal the
+    whole-run result, so the inclusive (first, last) shot ranges no longer drop each
+    batch's final shot.
+    """
     # ranges are inclusive (first, last); the batch slice used to stop one short
     xes = xes_controller(tmp_path)
     xes.cache_results = False
@@ -424,6 +618,10 @@ def test_shot_batches_cover_every_shot(experiment, tmp_path):
 
 
 def test_filter_nan_drops_nan_shots():
+    """
+    filter_nan clears the shot mask wherever the filter key (ipm) is NaN and leaves
+    the other shots untouched.
+    """
     run = type("Run", (), {"update_status": lambda self, msg: None})()
     run.xray = np.ones(5, dtype=int)
     run.ipm = np.array([1.0, np.nan, 3.0, np.nan, 5.0])
@@ -435,6 +633,12 @@ def test_filter_nan_drops_nan_shots():
 
 
 def test_parallel_range_builds_the_time_axis_on_the_parent(experiment, tmp_path):
+    """
+    When only mintime/maxtime/time_step are given, primary_analysis_parallel_range
+    builds time_bins on the parent controller rather than only inside the Pool
+    workers, so cache_config records the axis (and end_index) and
+    post_analysis.noise_floor can run on the combined result.
+    """
     # mintime/maxtime/time_step used to be turned into time_bins only inside the Pool
     # workers, leaving the parent with time_bins=None for the cache and post-processing
     from XSpect.XSpect_PostProcessing import post_analysis
@@ -455,6 +659,12 @@ def test_parallel_range_builds_the_time_axis_on_the_parent(experiment, tmp_path)
 
 
 def test_cache_notices_a_time_step_change(experiment, tmp_path):
+    """
+    Changing time_step from 1.0 to 0.5 ps with the same mintime/maxtime makes
+    primary_analysis_cached reprocess the runs (a status line mentions reprocessing
+    and time) and return 19 time bins instead of 10, so a cache made for one axis
+    is not reused for another.
+    """
     coarse = xes_controller(tmp_path)
     coarse.time_bins = None
     coarse.mintime, coarse.maxtime, coarse.time_step = -1.0, 8.0, 1.0
@@ -470,6 +680,12 @@ def test_cache_notices_a_time_step_change(experiment, tmp_path):
 
 
 def test_fresh_kernel_can_list_and_merge_caches(experiment, tmp_path):
+    """
+    A fresh controller with increment=None lists both run caches as usable (with
+    or without an experiment), merges them while adopting the cached batch size of
+    400 and reproduces the original result, while an explicitly different increment
+    is still reported as a config mismatch.
+    """
     first = xes_controller(tmp_path)
     first.primary_analysis_cached(CORES, experiment, 400, tasktimeout=TIMEOUT)
 
@@ -493,6 +709,12 @@ def test_fresh_kernel_can_list_and_merge_caches(experiment, tmp_path):
 
 
 def test_xas_parallel_loop_runs_and_carries_the_energy_axis(experiment):
+    """
+    XASBatchAnalysis_1D_energy.primary_analysis_parallel_loop runs (imap used to
+    pass the run into the experiment slot and raise TypeError), returns one result
+    per run, copies the worker-derived energy_bins onto the parent and matches the
+    serial loop exactly.
+    """
     # imap passed the run into the experiment slot, so this always raised TypeError
     serial = xas_controller(C.XASBatchAnalysis_1D_energy)
     serial.primary_analysis_loop(experiment)
@@ -505,6 +727,12 @@ def test_xas_parallel_loop_runs_and_carries_the_energy_axis(experiment):
 
 
 def test_pooled_batch_statistics_are_unbiased():
+    """
+    pool_batch_statistics pools ddof=0 batch spreads as
+    sqrt(sum_m n_m s_m^2 / (N - M)) with err = std * sqrt(N), and the result is not
+    biased low against the ddof=1 spread of all shots, which the earlier (n_m - 1)
+    weighting was.
+    """
     rng = np.random.default_rng(1)
     shots = rng.normal(5.0, 2.0, size=(300, 3))      # 300 shots in one bin, 3 pixels
     batches = []
@@ -524,6 +752,11 @@ def test_pooled_batch_statistics_are_unbiased():
 
 
 def test_static_xas_honors_user_energy_bins(experiment):
+    """
+    primary_analysis_static bins onto a user-supplied energy_bins (every other
+    setpoint, six values) instead of the run's setpoints and records that axis on
+    the returned run.
+    """
     xas = xas_controller(C.XASBatchAnalysis)
     xas.energy_bins = S.ENERGY_SETPOINTS[::2]
     f = xas.primary_analysis_static(experiment, 1)
@@ -532,6 +765,11 @@ def test_static_xas_honors_user_energy_bins(experiment):
 
 
 def test_snr_window_keeps_empty_time_bins_nan():
+    """
+    snr_window keeps a fully NaN (empty) delay bin NaN in the integrated trace
+    instead of letting nansum turn it into zero, while still returning a finite SNR
+    from the populated bins.
+    """
     from XSpect.XSpect_PostProcessing import post_analysis
 
     run = type("Run", (), {})()
