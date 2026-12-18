@@ -200,7 +200,8 @@ except one that is documented instead.
   retained per-ROI spectra; the three step-by-step XAS debug notebooks pass the
   setpoint array to `energy_binning`; `XSpect_XES_scanvar.ipynb` keeps unpopulated
   scan steps NaN; `raw_analysis.ipynb` lists the smalldata directory and
-  de-duplicates setpoints. `docs/Getting_started_XAS.md` plots `energy_bins`.
+  de-duplicates setpoints; `examples/XSpect_Test.ipynb` had an unterminated plot call
+  (pre-existing) that is now closed. `docs/Getting_started_XAS.md` plots `energy_bins`.
 - **Tests**: the virtual-read test requires every key back on fork-capable
   platforms, and seven tests cover the items above.
 - **Not changed**: `XSpect_FeFoil.ipynb` reads `epics/dccm_E` instead of
