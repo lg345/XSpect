@@ -17,6 +17,18 @@ from XSpect.XSpect_Analysis import *
 from XSpect.XSpect_Controller import *
 from scipy.interpolate import interp2d
 
+# numpy 2.x renamed trapz to trapezoid
+_trapezoid = getattr(np, 'trapezoid', None) or getattr(np, 'trapz')
+
+
+def _interp2d_available():
+    # interp2d was removed in SciPy 1.14; the name still imports but raises on use
+    try:
+        interp2d([0.0, 1.0], [0.0, 1.0], [[0.0, 1.0], [1.0, 2.0]])
+        return True
+    except Exception:
+        return False
+
 class SpectroscopyVisualization:                
     def __init__(self):
         pass
@@ -169,7 +181,7 @@ class XESVisualization(SpectroscopyVisualization):
             y=self.background_subtracted
         x=self.energy
         mask = (x >= low) & (x <= high)
-        area = np.abs(np.trapz(y[mask], x[mask]))
+        area = np.abs(_trapezoid(y[mask], x[mask]))
         if area == 0:
             raise ValueError("The area for normalization is zero, normalization cannot be performed.")
         normalized_y = y / area
@@ -285,7 +297,7 @@ class XESVisualization(SpectroscopyVisualization):
                     for i in indices:
                         x = analysis_object.time_bins
                         y = np.nansum(diff[:,i[0]:i[1]], axis = 1)
-                        y_norm = (1/np.trapz(y))
+                        y_norm = (1/_trapezoid(y))
                         y = y_norm * y
                         error = np.sqrt(np.nansum(err[:,i[0]:i[1]]**2, axis = 1))
                         error = y_norm * error
@@ -314,8 +326,9 @@ def _first_attr(obj, *names):
 
 class XASVisualization(SpectroscopyVisualization):
     def __init__(self):
-        self.vmin=-0.1
-        self.vmax=0.1
+        # None: each 2D difference plot is scaled to its own data; set both to pin the scale
+        self.vmin=None
+        self.vmax=None
         pass
     def plot_XAS(self,run,detector_key,ccm_key):
         det=getattr(run,detector_key)
@@ -336,6 +349,21 @@ class XASVisualization(SpectroscopyVisualization):
         except AttributeError:
             # only needed when interpolate=True
             energy_bins = getattr(xas_analysis, 'energy_bins', getattr(xas_analysis, 'ccm_bins', None))
+
+        if interpolate:
+            # Interpolation needs a per-run energy axis (`energies`), which the controllers
+            # no longer write, and SciPy >= 1.14 has no interp2d. Sum the runs directly
+            # instead, which is exact when every run was binned onto the same axis.
+            axes = [getattr(run, 'energies', getattr(run, 'ccm_energies', None)) for run in xas_analysis.analyzed_runs]
+            if any(axis is None for axis in axes) or not _interp2d_available():
+                first = getattr(xas_analysis.analyzed_runs[0], 'energy_bins', None)
+                same_axis = first is not None and all(
+                    getattr(run, 'energy_bins', None) is not None and np.array_equal(run.energy_bins, first)
+                    for run in xas_analysis.analyzed_runs)
+                print('combine_spectra: interpolation unavailable (%s); summing the runs directly%s.'
+                      % ('no per-run energies' if any(axis is None for axis in axes) else 'SciPy has no interp2d',
+                         '' if same_axis else ', although the runs do not share one energy axis'))
+                interpolate = False
 
         summed_laser_on = np.zeros_like(xas_laser)
         summed_laser_off = np.zeros_like(xas)
@@ -387,12 +415,21 @@ class XASVisualization(SpectroscopyVisualization):
 #         vmin, vmax = np.nanpercentile(difference_spectrum, [0,99])
         plt.figure(dpi=100)
 #         plt.imshow(difference_spectrum.T, cmap='RdBu', vmin=self.vmin, vmax=self.vmax, origin='lower',aspect='auto',extent=[xas_analysis.mintime,xas_analysis.maxtime,xas_analysis.minccm,xas_analysis.maxccm])
-        if (vmin==None and vmax==None):
+        # Color scale: the call's vmin/vmax, else the object's vmin/vmax, else the data.
+        # Passing a separate vmin/vmax to contourf on top of the levels pinned the colors
+        # to +-0.1 whatever the levels were, washing out auto-scaled plots.
+        if vmin is None and vmax is None:
+            vmin, vmax = self.vmin, self.vmax
+        if vmin is None and vmax is None:
             vmax = np.nanmax(np.abs(difference_spectrum))
             vmin = -vmax
+        elif vmin is None:
+            vmin = -vmax
+        elif vmax is None:
+            vmax = -vmin
         contlevels = np.linspace(vmin*0.5, vmax*0.5, 20)
         
-        plt.contourf(_first_attr(xas_analysis, 'energy_bins', 'ccm_bins'), xas_analysis.time_bins, difference_spectrum, contlevels, cmap = 'RdBu',extend="max",vmin=self.vmin,vmax=self.vmax)
+        plt.contourf(_first_attr(xas_analysis, 'energy_bins', 'ccm_bins'), xas_analysis.time_bins, difference_spectrum, contlevels, cmap = 'RdBu',extend="max")
         plt.colorbar()
         plt.xlabel('Energy (keV)')
         plt.ylabel('Time (ps)')

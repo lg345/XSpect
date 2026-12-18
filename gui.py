@@ -272,7 +272,7 @@ class XSpectGUI:
                 xas_key='epix_xray_not_laser_time_energy_binned',
                 norm_laser_key='ipm_simultaneous_laser_time_energy_binned',
                 norm_key='ipm_xray_not_laser_time_energy_binned',
-                interpolate=True
+                interpolate=False  # per-run interpolation needs an axis the controllers do not write
             )
                         # 1. Call the statistics methods
             self.xas.aggregate_statistics()

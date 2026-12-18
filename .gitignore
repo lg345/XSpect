@@ -17,3 +17,9 @@ examples/results/
 
 # MkDocs generated site
 site/
+
+# Per-run result caches written by the legacy controllers (BatchAnalysis.cache_dir)
+XSpect_processed/
+
+# Output of the real-data comparison tools in tests/realdata
+tests/realdata/out/

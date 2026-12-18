@@ -57,10 +57,12 @@ class BatchAnalysis:
         self.lxt_key='lxt_ttc'
         self.import_roi=None
         self.combine_rois=True
-        self.keys_to_save=['start_index','end_index','run_file','run_number','verbose','status','status_datetime','epix_ROI_1_summed','epix_summed']
+        self.keys_to_save=['start_index','end_index','run_file','run_number','verbose','status','status_datetime','epix_ROI_1_summed','epix_summed','run_shots','total_shots']
         self.patch_mode='average'
         self.arbitrary_filter=False
         self.hitfind=False
+        # Normalization channel: False uses the ipm key, True the summed epix10k2M scattering
+        self.scattering=False
 
         # Per-run result cache. Primary analysis writes one file per run into
         # cache_dir so that adding a run later only processes the new run; see
@@ -157,14 +159,14 @@ class BatchAnalysis:
 
     def primary_analysis_parallel_loop(self, cores, experiment, verbose=False):
         self.update_status(f"Starting parallel analysis loop with cores={cores}, experiment={experiment}, verbose={verbose}.")
+        # Axes derived inside the workers never reach this object, so build them here first
+        self._prepare_runs(experiment, verbose)
         pool = Pool(processes=cores)
         analyzed_runs = []
 
-        def callback(result):
-            analyzed_runs.append(result)
-
         with tqdm(total=len(self.runs), desc="Processing Runs", unit="Run") as pbar:
-            for analyzed_run in pool.imap(partial(self.primary_analysis, experiment=experiment, verbose=verbose), self.runs):
+            # imap supplies the run positionally; primary_analysis takes (experiment, run)
+            for analyzed_run in pool.imap(partial(self._primary_analysis_for_run, experiment=experiment, verbose=verbose), self.runs):
                 pbar.update(1)
                 analyzed_runs.append(analyzed_run)
 
@@ -173,18 +175,61 @@ class BatchAnalysis:
 
         analyzed_runs = [analyzed_run for analyzed_run in sorted(analyzed_runs, key=lambda x: (x.run_number, x.end_index))]
         self.analyzed_runs = analyzed_runs
+        # the energy axis a worker derived from the first run's setpoints stays on that run
+        if getattr(self, 'energy_bins', None) is None and analyzed_runs and getattr(analyzed_runs[0], 'energy_bins', None) is not None:
+            self.energy_bins = analyzed_runs[0].energy_bins
         self.update_status("Parallel analysis loop completed.")
         
 
     def primary_analysis(self):
         raise AttributeError('The primary_analysis must be implemented by the child classes.')
 
+    def _resolve_time_bins(self):
+        """
+        Return `time_bins`, building it from mintime/maxtime with numpoints or
+        time_step when it was not given directly. time_step takes precedence over
+        numpoints, as in the inline code this replaces.
+        """
+        if self.time_bins is None:
+            if self.mintime is None or self.maxtime is None or (self.numpoints is None and self.time_step is None):
+                raise ValueError('No time axis: set time_bins, or mintime and maxtime together with '
+                                 'numpoints or time_step, before running the analysis.')
+            if self.numpoints is not None:
+                self.time_bins = np.linspace(self.mintime, self.maxtime, self.numpoints)
+            if self.time_step is not None:
+                self.time_bins = np.arange(self.mintime, self.maxtime + self.time_step, self.time_step)
+        return self.time_bins
+
+    def _primary_analysis_for_run(self, run, experiment, verbose=False):
+        """primary_analysis with the run first, the argument order Pool.imap supplies."""
+        return self.primary_analysis(experiment, run, verbose=verbose)
+
+    def _crystal_geometry(self, roi_index):
+        """
+        d-spacing, crystal radius and detector distance for ROI number `roi_index`
+        (0-based): from `crystal_dict` (one dict, or one per ROI, else its first entry),
+        falling back to the crystal_d_space/crystal_radius/crystal_detector_distance
+        defaults when no crystal_dict is set.
+        """
+        crystal = getattr(self, 'crystal_dict', None)
+        if isinstance(crystal, list) and crystal:
+            entry = crystal[roi_index] if len(crystal) == len(self.roi_list) else crystal[0]
+        elif isinstance(crystal, dict) and crystal:
+            entry = crystal
+        else:
+            return self.crystal_d_space, self.crystal_radius, self.crystal_detector_distance
+        d_space = vonHamos().dspacing(entry['crystal'], entry['h'], entry['k'], entry['l'])
+        return d_space, entry['radius'], entry['detector_distance']
+
     def primary_analysis_range(self, experiment, run, shot_ranges, verbose=False, method=None):
         try:
             if method is None:
                 method = self.primary_analysis 
             start, end = shot_ranges
-            return method(run=run, experiment=experiment, start_index=start, end_index=end, verbose=verbose)
+            # break_into_shot_ranges hands out inclusive (first, last) shot indices while
+            # spectroscopy_run slices [start_index:end_index), so pass last + 1: with
+            # end_index=end every batch silently dropped its final shot.
+            return method(run=run, experiment=experiment, start_index=start, end_index=end + 1, verbose=verbose)
         except Exception as e:
             # Return or log the exception with enough details
             return {"error": str(e), "run": run, "shot_ranges": shot_ranges}
@@ -205,7 +250,10 @@ class BatchAnalysis:
         self.update_status("Parsing run shots.")
         run_shots_dict = {}
         for run in self.runs:
-            f = spectroscopy_run(experiment, run, verbose=verbose, end_index=self.end_index)
+            # Count the whole run: break_into_shot_ranges truncates to the inclusive
+            # end_index. Passing end_index here counted exclusively, which lost the
+            # final shot before the ranges were even built.
+            f = spectroscopy_run(experiment, run, verbose=verbose)
             f.get_run_shot_properties()
             run_shots_dict[run] = f.total_shots
         self.run_shots = run_shots_dict
@@ -266,6 +314,7 @@ class BatchAnalysis:
             found[int(batch.run_number)].append(batch)
 
         written = []
+        self.cache_refused_runs = []
         for run in sorted(found):
             n_found = len(found[run])
             n_expected = expected.get(run, n_found)
@@ -274,6 +323,7 @@ class BatchAnalysis:
                     f"NOT caching run {run}: only {n_found} of {n_expected} shot batches "
                     f"came back. Check this log for timeouts and raise tasktimeout; "
                     f"caching now would make the shortfall permanent.")
+                self.cache_refused_runs.append((run, n_found, n_expected))
                 continue
             written.append(analysis.save_run_cache(
                 self, run, found[run], cache_dir=self.cache_dir,
@@ -335,6 +385,15 @@ class BatchAnalysis:
         self.increment = increment
         self.cache_method = method.__name__ if method is not None else 'primary_analysis'
 
+        # Build the axes (time bins, scan or energy setpoints) on this object now: the
+        # cache config compared below must record what the batches will actually use,
+        # and anything derived inside a Pool worker never comes back to this object.
+        saved_runs, self.runs = self.runs, requested
+        try:
+            self._prepare_runs(experiment, verbose)
+        finally:
+            self.runs = saved_runs
+
         # Refuse a mixed-sample request before spending the Pool on it. A run tagged
         # with another sample is refused even when it is about to be reprocessed:
         # retagging is done explicitly, with tag_run_caches.
@@ -368,6 +427,7 @@ class BatchAnalysis:
             # rather than scoped to a single run with a partial batch list.
             saved = (self.runs, self.run_shots, self.run_shot_ranges,
                      self.analyzed_runs, self.cache_results)
+            refused = []
             try:
                 self.cache_results = True
                 for run in to_process:
@@ -379,9 +439,18 @@ class BatchAnalysis:
                                                          verbose=verbose, method=method,
                                                          tasktimeout=tasktimeout,
                                                          combine=False)
+                    refused.extend(getattr(self, 'cache_refused_runs', []))
             finally:
                 (self.runs, self.run_shots, self.run_shot_ranges,
                  self.analyzed_runs, self.cache_results) = saved
+            if refused:
+                # Merging now would quietly fall back to whatever cache these runs had
+                # before (or fail with 'no cache'), so stop with the real reason.
+                raise RuntimeError(
+                    'Not every shot batch came back for run(s) %s, so they were not cached: %s. '
+                    'Raise tasktimeout or check the status log for batch errors. No merge was done.'
+                    % ([r for r, _, _ in refused],
+                       '; '.join('run %s: %d of %d batches' % item for item in refused)))
         else:
             self.update_status('Every requested run was already cached.')
 
@@ -517,6 +586,10 @@ class XESBatchAnalysis(BatchAnalysis):
     def __init__(self):
         super().__init__()
 
+    def _prepare_runs(self, experiment, verbose=False):
+        """Build the time axis on this object before the shot batches are dispatched."""
+        self._resolve_time_bins()
+
  
     
     def primary_analysis(self,experiment,run,verbose=False,start_index=None,end_index=None):
@@ -527,7 +600,7 @@ class XESBatchAnalysis(BatchAnalysis):
                 start_index=self.start_index
             except AttributeError:
                 start_index=0
-        self.time_bins=np.linspace(self.mintime,self.maxtime,self.numpoints)
+        self._resolve_time_bins()
         f=spectroscopy_run(experiment,run,verbose=verbose,start_index=start_index,end_index=end_index)
         f.load_run_keys(self.keys,self.friendly_names)
         f.load_run_key_delayed(self.key_epix,self.friendly_name_epix)
@@ -537,7 +610,7 @@ class XESBatchAnalysis(BatchAnalysis):
         analysis.filter_detector_adu(f,'epix',adu_threshold=self.adu_cutoff)
         analysis.union_shots(f,'epix_ROI_1',['simultaneous','laser'])
         analysis.separate_shots(f,'epix_ROI_1',['xray','laser'])
-        self.bins=np.linspace(self.mintime,self.maxtime,self.numpoints)
+        self.bins=self.time_bins
         analysis.time_binning(f,self.bins,lxt_key=self.lxt_key)
         analysis.union_shots(f,'timing_bin_indices',['simultaneous','laser'])
         analysis.separate_shots(f,'timing_bin_indices',['xray','laser'])
@@ -545,7 +618,7 @@ class XESBatchAnalysis(BatchAnalysis):
         analysis.reduce_detector_temporal(f,'epix_ROI_1_xray_not_laser','timing_bin_indices_xray_not_laser',average=False)
         analysis.normalize_xes(f,'epix_ROI_1_simultaneous_laser_time_binned')
         analysis.normalize_xes(f,'epix_ROI_1_xray_not_laser_time_binned')   
-        if self.pixels_to_patch.any()!=None:
+        if getattr(self, 'pixels_to_patch', None) is not None:
             analysis.pixels_to_patch=self.pixels_to_patch
         f.close_h5()
         analysis.make_energy_axis(f,f.epix_ROI_1.shape[1],A=self.crystal_detector_distance,R=self.crystal_radius,d=self.crystal_d_space)
@@ -741,11 +814,7 @@ class XESBatchAnalysisRotation(XESBatchAnalysis):
                 start_index=self.start_index
             except AttributeError:
                 start_index=0
-        if self.time_bins is None:
-            if self.numpoints is not None:
-                self.time_bins=np.linspace(self.mintime,self.maxtime,self.numpoints)
-            if self.time_step is not None:
-                self.time_bins = np.arange(self.mintime, self.maxtime+self.time_step, self.time_step)
+        self._resolve_time_bins()
         self.end_index=end_index
         self.start_index=start_index
         
@@ -854,43 +923,10 @@ class XESBatchAnalysisRotation(XESBatchAnalysis):
             ## If crystal dictionaries not supplied, use defined d spacing, crystal radius, and detector distance
             pixels = getattr(f, label3 + '_time_binned').shape[1]
 
-            if hasattr(self, 'crystal_dict'):
-                if isinstance(self.crystal_dict, dict) and self.crystal_dict != {}:
-                    vH = vonHamos()
-                    crystal = self.crystal_dict['crystal']
-                    h = self.crystal_dict['h']
-                    k = self.crystal_dict['k']
-                    l = self.crystal_dict['l']
-                    d_space = vH.dspacing(crystal, h, k, l)
-                    
-                    radius = self.crystal_dict['radius']
-                    detector_distance = self.crystal_dict['detector_distance']
-                elif isinstance(self.crystal_dict, list) and self.crystal_dict != []:
-                    vH = vonHamos()
-                    if len(self.crystal_dict) == len(self.roi_list):
-                        crystal = self.crystal_dict[ii]['crystal']
-                        h = self.crystal_dict[ii]['h']
-                        k = self.crystal_dict[ii]['k']
-                        l = self.crystal_dict[ii]['l']
-                        d_space = vH.dspacing(crystal, h, k, l)
-                        
-                        radius = self.crystal_dict[ii]['radius']
-                        detector_distance = self.crystal_dict[ii]['detector_distance']
-                    else:
-                        crystal = self.crystal_dict[0]['crystal']
-                        h = self.crystal_dict[0]['h']
-                        k = self.crystal_dict[0]['k']
-                        l = self.crystal_dict[0]['l']
-                        d_space = vH.dspacing(crystal, h, k, l)
-                        
-                        radius = self.crystal_dict[0]['radius']
-                        detector_distance = self.crystal_dict[0]['detector_distance']
-                else:
-                    d_space = self.crystal_d_space
-                    radius = self.crystal_radius
-                    detector_distance = self.crystal_detector_distance
-                    
-                analysis.make_energy_axis(f, pixels, A=detector_distance, R=radius, d=d_space, name = roi)
+            # crystal_dict (one dict, or one per ROI) or the crystal_* defaults; the energy
+            # axis used to be skipped entirely without a crystal_dict
+            d_space, radius, detector_distance = self._crystal_geometry(ii)
+            analysis.make_energy_axis(f, pixels, A=detector_distance, R=radius, d=d_space, name = roi)
 
             self.keys_to_save.extend([roi + '_energy'])
             
@@ -922,7 +958,58 @@ class XESBatchAnalysisRotation(XESBatchAnalysis):
         return f
             
         
-class RIXSBatchAnalysis_2D(BatchAnalysis):     
+class _RIXSMixin:
+    """
+    Shared by the RIXS controllers: one incident-energy axis per run, so that shot
+    batches of a step scan line up, and a sum-over-batches combine step.
+    """
+    # the incident-energy axis decides the RIXS numbers as much as the time axis does
+    cache_config_extra_keys = ('energy_bins', 'minenergy', 'maxenergy', 'numpoints_energy')
+
+    def energy_setpoints(self, experiment, run):
+        """Unique mono setpoints of the whole run (honoring end_index), or None without a setpoint key."""
+        if 'energy_E_setpoint' not in self.friendly_names:
+            return None
+        end = -1 if self.end_index in (None, -1) else self.end_index + 1
+        f = spectroscopy_run(experiment, run, end_index=end)
+        f.load_run_keys([self.keys[self.friendly_names.index('energy_E_setpoint')]], ['energy_E_setpoint'])
+        if not hasattr(f, 'energy_E_setpoint'):
+            return None
+        values = np.asarray(f.energy_E_setpoint, dtype=float)
+        return np.unique(values[np.isfinite(values)])
+
+    def _prepare_runs(self, experiment, verbose=False):
+        """A shot batch sees only part of an energy scan, so every batch takes the axis of its whole run."""
+        self.energy_bins_by_run = {}
+        if getattr(self, 'energy_bins', None) is not None:
+            return
+        for run in self.runs:
+            bins = self.energy_setpoints(experiment, run)
+            if bins is not None and bins.size:
+                self.energy_bins_by_run[run] = bins
+                self.update_status('Run %s: %d incident-energy setpoints from %.6g to %.6g'
+                                   % (run, bins.size, bins[0], bins[-1]))
+
+    def _batch_energy_bins(self, f, run):
+        """The user's energy_bins, else the whole-run setpoints, else this batch's setpoints, else a regular grid."""
+        bins = getattr(self, 'energy_bins', None)
+        if bins is None:
+            bins = getattr(self, 'energy_bins_by_run', {}).get(run)
+        if bins is None:
+            try:
+                bins = np.unique(getattr(f, 'energy_E_setpoint'))
+            except (KeyError, AttributeError) as e:
+                self.update_status('Key does not exist: %s' % e.args[0])
+                bins = np.linspace(self.minenergy, self.maxenergy, self.numpoints_energy)
+        return np.asarray(bins)
+
+    def combine_analyzed_runs(self, analysis, average_laser_off=False):
+        if average_laser_off:
+            raise ValueError('average_laser_off is not implemented for RIXS analysis.')
+        return analysis.combine_rixs_batches(self)
+
+
+class RIXSBatchAnalysis_2D(_RIXSMixin, BatchAnalysis):     
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.mintime=None
@@ -932,7 +1019,14 @@ class RIXSBatchAnalysis_2D(BatchAnalysis):
         self.minenergy=7.105
         self.maxenergy=7.135
         self.numpoints_energy=90
+        self.energy_bins=None
+        self.energy_bins_by_run={}
         self.filters=[]
+
+    def _prepare_runs(self, experiment, verbose=False):
+        _RIXSMixin._prepare_runs(self, experiment, verbose)
+        self._resolve_time_bins()
+
     def primary_analysis(self,experiment,run,verbose=False,start_index=None,end_index=None):
         if end_index==None:
             end_index=self.end_index
@@ -945,21 +1039,17 @@ class RIXSBatchAnalysis_2D(BatchAnalysis):
         self.end_index=end_index
         self.start_index=start_index
         
-        if self.time_bins is None:
-            if self.numpoints is not None:
-                self.time_bins=np.linspace(self.mintime,self.maxtime,self.numpoints)
-            if self.time_step is not None:
-                self.time_bins = np.arange(self.mintime, self.maxtime+self.time_step, self.time_step)
+        self._resolve_time_bins()
 
-        if self.scattering==True:
-            f.load_sum_run_scattering('epix10k2M/azav_azav')
-            f.ipm=f.scattering[:]
-        
         f=spectroscopy_run(experiment,run,verbose=verbose,start_index=start_index,end_index=end_index)
         analysis=XESAnalysis()
 
         f.get_run_shot_properties()
         f.load_run_keys(self.keys,self.friendly_names)
+
+        if self.scattering==True:
+            f.load_sum_run_scattering('epix10k2M/azav_azav')
+            f.ipm=f.scattering[:]
 
         if hasattr(self, 'pixels_to_patch'):
             analysis.pixels_to_patch=self.pixels_to_patch
@@ -969,13 +1059,18 @@ class RIXSBatchAnalysis_2D(BatchAnalysis):
         self.add_filter('xray', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
         self.add_filter('simultaneous', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
 
-        analysis.energy_binning(f,self.energy_bins,'energy')
+        # Incident-energy axis shared by every batch of the run (see _RIXSMixin).
+        # energy_binning lives on XASAnalysis; the rest of the RIXS pass uses XESAnalysis.
+        XASAnalysis().energy_binning(f, self._batch_energy_bins(f, run), 'energy')
+        self.keys_to_save.extend(['energy_bins'])
 
         for fil in self.filters:
             analysis.filter_shots(f, fil['FilterType'], fil['FilterKey'], fil['FilterThreshold'])
     
         analysis.union_shots(f,'timing_bin_indices',['simultaneous','laser'])
         analysis.separate_shots(f,'timing_bin_indices',['xray','laser'])
+        analysis.union_shots(f,'energy_bin_indices',['simultaneous','laser'])
+        analysis.separate_shots(f,'energy_bin_indices',['xray','laser'])
 
         if self.use_droplets:
             analysis.droplet_reconstruction(f, self.key_epix, self.friendly_name_epix, rois = self.rois, shot_range = [self.start_index, self.end_index])
@@ -1038,51 +1133,19 @@ class RIXSBatchAnalysis_2D(BatchAnalysis):
             label3 = label1 + '_reduced'
             # analysis.reduce_detector_temporal(f, label3, 'timing_bin_indices_simultaneous_laser', average = False)
             analysis.reduce_detector_2D(f, label3, 'time_bins', 'timing_bin_indices_simultaneous_laser', 'energy_bins', 'energy_bin_indices_simultaneous_laser', average = False)
-            self.keys_to_save.extend([label3 + '_time_binned', label3 + '_bincount', label3 + '_std'])
+            self.keys_to_save.extend([label3 + '_time_energy_binned', label3 + '_bincount', label3 + '_std'])
             
             label4 = label2 + '_reduced'
-            analysis.reduce_detector_2D(f, label4, 'time_bins', 'timing_bin_indices_simultaneous_laser', 'energy_bins', 'energy_bin_indices_simultaneous_laser', average = False)
-            self.keys_to_save.extend([label4 + '_time_binned', label4 + '_bincount', label4 + '_std'])
+            analysis.reduce_detector_2D(f, label4, 'time_bins', 'timing_bin_indices_xray_not_laser', 'energy_bins', 'energy_bin_indices_xray_not_laser', average = False)
+            self.keys_to_save.extend([label4 + '_time_energy_binned', label4 + '_bincount', label4 + '_std'])
 
-            pixels = getattr(f, label3 + '_time_binned').shape[1]
+            # (time, energy, pixel): the emission axis is the last one
+            pixels = getattr(f, label3 + '_time_energy_binned').shape[2]
 
-            if hasattr(self, 'crystal_dict'):
-                if isinstance(self.crystal_dict, dict) and self.crystal_dict != {}:
-                    vH = vonHamos()
-                    crystal = self.crystal_dict['crystal']
-                    h = self.crystal_dict['h']
-                    k = self.crystal_dict['k']
-                    l = self.crystal_dict['l']
-                    d_space = vH.dspacing(crystal, h, k, l)
-                    
-                    radius = self.crystal_dict['radius']
-                    detector_distance = self.crystal_dict['detector_distance']
-                elif isinstance(self.crystal_dict, list) and self.crystal_dict != []:
-                    vH = vonHamos()
-                    if len(self.crystal_dict) == len(self.roi_list):
-                        crystal = self.crystal_dict[ii]['crystal']
-                        h = self.crystal_dict[ii]['h']
-                        k = self.crystal_dict[ii]['k']
-                        l = self.crystal_dict[ii]['l']
-                        d_space = vH.dspacing(crystal, h, k, l)
-                        
-                        radius = self.crystal_dict[ii]['radius']
-                        detector_distance = self.crystal_dict[ii]['detector_distance']
-                    else:
-                        crystal = self.crystal_dict[0]['crystal']
-                        h = self.crystal_dict[0]['h']
-                        k = self.crystal_dict[0]['k']
-                        l = self.crystal_dict[0]['l']
-                        d_space = vH.dspacing(crystal, h, k, l)
-                        
-                        radius = self.crystal_dict[0]['radius']
-                        detector_distance = self.crystal_dict[0]['detector_distance']
-                else:
-                    d_space = self.crystal_d_space
-                    radius = self.crystal_radius
-                    detector_distance = self.crystal_detector_distance
-                    
-                analysis.make_energy_axis(f, pixels, A=detector_distance, R=radius, d=d_space, name = roi)
+            # crystal_dict (one dict, or one per ROI) or the crystal_* defaults; the energy
+            # axis used to be skipped entirely without a crystal_dict
+            d_space, radius, detector_distance = self._crystal_geometry(ii)
+            analysis.make_energy_axis(f, pixels, A=detector_distance, R=radius, d=d_space, name = roi)
 
             self.keys_to_save.extend([roi + '_energy'])
             
@@ -1091,15 +1154,25 @@ class RIXSBatchAnalysis_2D(BatchAnalysis):
 
         return f
         
-class RIXSBatchAnalysis_1D(BatchAnalysis):     
+class RIXSBatchAnalysis_1D(_RIXSMixin, BatchAnalysis):     
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.mintime=None
+        self.maxtime=None
         self.numpoints=None
         self.time_step=None
         self.minenergy=7.105
         self.maxenergy=7.135
         self.numpoints_energy=90
+        self.energy_bins=None
+        self.energy_bins_by_run={}
         self.filters=[]
+
+    def _prepare_runs(self, experiment, verbose=False):
+        _RIXSMixin._prepare_runs(self, experiment, verbose)
+        if self.time_bins is not None or self.numpoints is not None or self.time_step is not None:
+            self._resolve_time_bins()
+
     def primary_analysis(self,experiment,run,verbose=False,start_index=None,end_index=None):
         if end_index==None:
             end_index=self.end_index
@@ -1112,37 +1185,37 @@ class RIXSBatchAnalysis_1D(BatchAnalysis):
         self.end_index=end_index
         self.start_index=start_index
         
-        if self.time_bins is None:
-            if self.numpoints is not None:
-                self.time_bins=np.linspace(self.mintime,self.maxtime,self.numpoints)
-            if self.time_step is not None:
-                self.time_bins = np.arange(self.mintime, self.maxtime+self.time_step, self.time_step)
-
-        if self.scattering==True:
-            f.load_sum_run_scattering('epix10k2M/azav_azav')
-            f.ipm=f.scattering[:]
-        
         f=spectroscopy_run(experiment,run,verbose=verbose,start_index=start_index,end_index=end_index)
         analysis=XESAnalysis()
 
         f.get_run_shot_properties()
         f.load_run_keys(self.keys,self.friendly_names)
 
+        if self.scattering==True:
+            f.load_sum_run_scattering('epix10k2M/azav_azav')
+            f.ipm=f.scattering[:]
+
         if hasattr(self, 'pixels_to_patch'):
             analysis.pixels_to_patch=self.pixels_to_patch
 
-        analysis.time_binning(f, self.time_bins)
-        self.keys_to_save.extend(['time_bins'])
-        self.add_filter('xray', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
-        self.add_filter('simultaneous', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
+        # A RIXS plane without time resolution needs no delay axis; bin and filter in
+        # time only when the user asked for one.
+        if self.time_bins is not None or self.numpoints is not None or self.time_step is not None:
+            analysis.time_binning(f, self._resolve_time_bins())
+            self.keys_to_save.extend(['time_bins'])
+            self.add_filter('xray', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
+            self.add_filter('simultaneous', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
 
-        analysis.energy_binning(f,self.energy_bins,'energy')
+        # Incident-energy axis shared by every batch of the run (see _RIXSMixin).
+        # energy_binning lives on XASAnalysis; the rest of the RIXS pass uses XESAnalysis.
+        XASAnalysis().energy_binning(f, self._batch_energy_bins(f, run), 'energy')
+        self.keys_to_save.extend(['energy_bins'])
 
         for fil in self.filters:
             analysis.filter_shots(f, fil['FilterType'], fil['FilterKey'], fil['FilterThreshold'])
-    
-        analysis.union_shots(f,'timing_bin_indices',['simultaneous','laser'])
-        analysis.separate_shots(f,'timing_bin_indices',['xray','laser'])
+
+        analysis.union_shots(f,'energy_bin_indices',['simultaneous','laser'])
+        analysis.separate_shots(f,'energy_bin_indices',['xray','laser'])
 
         if self.use_droplets:
             analysis.droplet_reconstruction(f, self.key_epix, self.friendly_name_epix, rois = self.rois, shot_range = [self.start_index, self.end_index])
@@ -1204,51 +1277,18 @@ class RIXSBatchAnalysis_1D(BatchAnalysis):
         
             label3 = label1 + '_reduced'           
             analysis.reduce_detector_1D(f, label3, 'energy_bins', 'energy_bin_indices_simultaneous_laser', average = False)
-            self.keys_to_save.extend([label3 + '_time_binned', label3 + '_bincount', label3 + '_std'])
+            self.keys_to_save.extend([label3 + '_energy_binned', label3 + '_bincount', label3 + '_std'])
             
             label4 = label2 + '_reduced'
             analysis.reduce_detector_1D(f, label4, 'energy_bins', 'energy_bin_indices_xray_not_laser', average = False)
-            self.keys_to_save.extend([label4 + '_time_binned', label4 + '_bincount', label4 + '_std'])
+            self.keys_to_save.extend([label4 + '_energy_binned', label4 + '_bincount', label4 + '_std'])
 
-            pixels = getattr(f, label3 + '_time_binned').shape[1]
+            pixels = getattr(f, label3 + '_energy_binned').shape[1]
 
-            if hasattr(self, 'crystal_dict'):
-                if isinstance(self.crystal_dict, dict) and self.crystal_dict != {}:
-                    vH = vonHamos()
-                    crystal = self.crystal_dict['crystal']
-                    h = self.crystal_dict['h']
-                    k = self.crystal_dict['k']
-                    l = self.crystal_dict['l']
-                    d_space = vH.dspacing(crystal, h, k, l)
-                    
-                    radius = self.crystal_dict['radius']
-                    detector_distance = self.crystal_dict['detector_distance']
-                elif isinstance(self.crystal_dict, list) and self.crystal_dict != []:
-                    vH = vonHamos()
-                    if len(self.crystal_dict) == len(self.roi_list):
-                        crystal = self.crystal_dict[ii]['crystal']
-                        h = self.crystal_dict[ii]['h']
-                        k = self.crystal_dict[ii]['k']
-                        l = self.crystal_dict[ii]['l']
-                        d_space = vH.dspacing(crystal, h, k, l)
-                        
-                        radius = self.crystal_dict[ii]['radius']
-                        detector_distance = self.crystal_dict[ii]['detector_distance']
-                    else:
-                        crystal = self.crystal_dict[0]['crystal']
-                        h = self.crystal_dict[0]['h']
-                        k = self.crystal_dict[0]['k']
-                        l = self.crystal_dict[0]['l']
-                        d_space = vH.dspacing(crystal, h, k, l)
-                        
-                        radius = self.crystal_dict[0]['radius']
-                        detector_distance = self.crystal_dict[0]['detector_distance']
-                else:
-                    d_space = self.crystal_d_space
-                    radius = self.crystal_radius
-                    detector_distance = self.crystal_detector_distance
-                    
-                analysis.make_energy_axis(f, pixels, A=detector_distance, R=radius, d=d_space, name = roi)
+            # crystal_dict (one dict, or one per ROI) or the crystal_* defaults; the energy
+            # axis used to be skipped entirely without a crystal_dict
+            d_space, radius, detector_distance = self._crystal_geometry(ii)
+            analysis.make_energy_axis(f, pixels, A=detector_distance, R=radius, d=d_space, name = roi)
 
             self.keys_to_save.extend([roi + '_energy'])
             
@@ -1269,6 +1309,11 @@ class XASBatchAnalysis(BatchAnalysis):
         self.maxenergy=7.135
         self.numpoints_energy=90
         self.filters=[]
+
+    def _prepare_runs(self, experiment, verbose=False):
+        """Build the time axis on this object before runs are dispatched to a Pool."""
+        self._resolve_time_bins()
+
     def primary_analysis_loop(self, experiment, verbose=False):
         self.update_status(f"Starting primary analysis loop with experiment={experiment}, verbose={verbose}.")
         analyzed_runs = []
@@ -1278,14 +1323,14 @@ class XASBatchAnalysis(BatchAnalysis):
         self.update_status("Primary analysis loop completed.")
     def primary_analysis_parallel_loop(self, cores, experiment, verbose=False):
         self.update_status(f"Starting parallel analysis loop with cores={cores}, experiment={experiment}, verbose={verbose}.")
+        # Axes derived inside the workers never reach this object, so build them here first
+        self._prepare_runs(experiment, verbose)
         pool = Pool(processes=cores)
         analyzed_runs = []
 
-        def callback(result):
-            analyzed_runs.append(result)
-
         with tqdm(total=len(self.runs), desc="Processing Runs", unit="Run") as pbar:
-            for analyzed_run in pool.imap(partial(self.primary_analysis, experiment=experiment, verbose=verbose), self.runs):
+            # imap supplies the run positionally; primary_analysis takes (experiment, run)
+            for analyzed_run in pool.imap(partial(self._primary_analysis_for_run, experiment=experiment, verbose=verbose), self.runs):
                 pbar.update(1)
                 analyzed_runs.append(analyzed_run)
 
@@ -1294,6 +1339,9 @@ class XASBatchAnalysis(BatchAnalysis):
 
         analyzed_runs = [analyzed_run for analyzed_run in sorted(analyzed_runs, key=lambda x: (x.run_number, x.end_index))]
         self.analyzed_runs = analyzed_runs
+        # the energy axis a worker derived from the first run's setpoints stays on that run
+        if getattr(self, 'energy_bins', None) is None and analyzed_runs and getattr(analyzed_runs[0], 'energy_bins', None) is not None:
+            self.energy_bins = analyzed_runs[0].energy_bins
         self.update_status("Parallel analysis loop completed.")
     def primary_analysis(self,experiment,run,verbose=False):
         f=spectroscopy_run(experiment,run,verbose=verbose)
@@ -1306,11 +1354,7 @@ class XASBatchAnalysis(BatchAnalysis):
             
         analysis=XASAnalysis()
         
-        if self.time_bins is None:
-            if self.numpoints is not None:
-                self.time_bins=np.linspace(self.mintime,self.maxtime,self.numpoints)
-            if self.time_step is not None:
-                self.time_bins = np.arange(self.mintime, self.maxtime+self.time_step, self.time_step)
+        self._resolve_time_bins()
                 
         try:
             elist = self.energy_bins
@@ -1359,12 +1403,14 @@ class XASBatchAnalysis(BatchAnalysis):
             f.load_sum_run_scattering('epix10k2M/azav_azav')
             f.ipm=f.scattering[:]
         analysis=XASAnalysis()
-        try:
-            energy_val = getattr(f, 'energy_E_setpoint')
-            elist = np.unique(energy_val)
-        except (KeyError, AttributeError) as e:
-            self.update_status('Key does not exist: %s' % e.args[0])
-            elist = np.linspace(self.minenergy,self.maxenergy,self.numpoints_energy)
+        # the user's energy_bins, else the unique mono setpoints, else a regular grid
+        elist = getattr(self, 'energy_bins', None)
+        if elist is None:
+            try:
+                elist = np.unique(getattr(f, 'energy_E_setpoint'))
+            except (KeyError, AttributeError) as e:
+                self.update_status('Key does not exist: %s' % e.args[0])
+                elist = np.linspace(self.minenergy,self.maxenergy,self.numpoints_energy)
         for fil in self.filters:
             analysis.filter_shots(f,fil['FilterType'],fil['FilterKey'],fil['FilterThreshold']) 
         #analysis.union_shots(f,'epix',['simultaneous','laser'])
@@ -1381,10 +1427,14 @@ class XASBatchAnalysis(BatchAnalysis):
         #analysis.separate_shots(f,'timing_bin_indices',['xray','laser'])
         analysis.union_shots(f,'energy_bin_indices',['simultaneous','laser'])
         analysis.separate_shots(f,'energy_bin_indices',['xray','laser'])
-        #analysis.reduce_detector_energy_temporal(f,'epix_simultaneous_laser','timing_bin_indices_simultaneous_laser','energy_bin_indices_simultaneous_laser',average=True)
-        #analysis.reduce_detector_energy_temporal(f,'epix_xray_not_laser','timing_bin_indices_xray_not_laser','energy_bin_indices_xray_not_laser',average=True)
-        #analysis.reduce_detector_energy_temporal(f,'ipm_simultaneous_laser','timing_bin_indices_simultaneous_laser','energy_bin_indices_simultaneous_laser',average=True)
-        #analysis.reduce_detector_energy_temporal(f,'ipm_xray_not_laser','timing_bin_indices_xray_not_laser','energy_bin_indices_xray_not_laser',average=True)
+        # Static spectra: signal and I0 summed per incident-energy bin for each laser arm,
+        # under the same key names XASBatchAnalysis_1D_energy produces
+        setattr(self, 'energy_bins', elist)
+        for key in ('epix', 'ipm'):
+            analysis.union_shots(f, key, ['simultaneous', 'laser'])
+            analysis.separate_shots(f, key, ['xray', 'laser'])
+            analysis.reduce_detector_1D(f, key + '_simultaneous_laser', 'energy_bins', 'energy_bin_indices_simultaneous_laser', average=False)
+            analysis.reduce_detector_1D(f, key + '_xray_not_laser', 'energy_bins', 'energy_bin_indices_xray_not_laser', average=False)
         return f
 
 class XASBatchAnalysis_1D_energy(BatchAnalysis):

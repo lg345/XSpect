@@ -25,7 +25,9 @@ import warnings
 # The config comparison in compare_cache_config catches changed settings, but it
 # cannot see a change in the analysis maths itself, so an older cache would still
 # load and silently mix old numbers with new ones.
-_CACHE_VERSION = 1
+# Version 2: shot batches now cover their full inclusive range (the last shot of
+# every batch used to be dropped), so version 1 caches hold slightly different sums.
+_CACHE_VERSION = 2
 
 
 class _CachedBatch:
@@ -368,7 +370,10 @@ class SpectroscopyAnalysis:
                           'patch_mode', 'arbitrary_filter', 'hitfind', 'xes_line',
                           'crystal_dict', 'pixels_to_patch', 'increment',
                           'crystal_d_space', 'crystal_radius',
-                          'crystal_detector_distance']
+                          'crystal_detector_distance',
+                          # the time axis may be given through these instead of time_bins, and
+                          # a truncated run must not be reused for a full-run request
+                          'mintime', 'maxtime', 'numpoints', 'time_step', 'start_index', 'end_index']
 
     _CACHE_SCALAR_TYPES = (bool, int, float, str, datetime, np.bool_, np.integer,
                            np.floating, np.complexfloating)
@@ -429,9 +434,11 @@ class SpectroscopyAnalysis:
             first_array, second_array = np.asarray(first), np.asarray(second)
             if first_array.shape != second_array.shape:
                 return False
-            if first_array.dtype.kind != second_array.dtype.kind:
+            numeric = 'iufb'
+            if first_array.dtype.kind != second_array.dtype.kind and not (
+                    first_array.dtype.kind in numeric and second_array.dtype.kind in numeric):
                 return False
-            if first_array.dtype.kind in 'fc':
+            if first_array.dtype.kind in 'fc' or second_array.dtype.kind in 'fc':
                 # NaN is a legitimate value in a user-supplied axis, so treat it as
                 # equal to itself. Done by hand rather than with array_equal's
                 # equal_nan, which needs numpy >= 1.19 and raises on integer dtypes -
@@ -485,8 +492,14 @@ class SpectroscopyAnalysis:
             One readable line per differing key. Empty when the two agree, which is
             the only case in which a cache may be reused.
         """
+        # A controller that has not run yet carries increment=None. Adopt the cached
+        # batch size instead of flagging it, so caches can be listed and merged in a
+        # fresh kernel; merge_run_caches pins it from the first cache it loads.
+        adoptable = {key for key in ('increment',) if current.get(key) is None and key in cached}
         differences = []
         for key in sorted(set(cached) | set(current)):
+            if key in adoptable:
+                continue
             if key not in cached:
                 differences.append('%s: absent from cache, now %s'
                                    % (key, self._describe_config_value(current[key])))
@@ -542,7 +555,11 @@ class SpectroscopyAnalysis:
         """
         info = self._cache_experiment_info(analysis_object, experiment)
         experiment_id = info.get('experiment_id', 'experiment')
-        return os.path.join(cache_dir, '%s_Run%04d.pkl' % (experiment_id, int(run)))
+        # a non-default per-batch method (primary_analysis_static, ...) gets its own file,
+        # so a static and a time-resolved analysis of one run no longer overwrite each other
+        method = getattr(analysis_object, 'cache_method', None) or 'primary_analysis'
+        suffix = '' if method == 'primary_analysis' else '_' + method
+        return os.path.join(cache_dir, '%s_Run%04d%s.pkl' % (experiment_id, int(run), suffix))
 
     def _cacheable(self, value):
         """Whether a value is a plain array/scalar/container safe to pickle."""
@@ -995,7 +1012,7 @@ class SpectroscopyAnalysis:
                 'experiment_id', 'experiment')
         else:
             prefix = '*'
-        paths = sorted(glob.glob(os.path.join(cache_dir, prefix + '_Run[0-9][0-9][0-9][0-9].pkl')))
+        paths = sorted(glob.glob(os.path.join(cache_dir, prefix + '_Run[0-9][0-9][0-9][0-9]*.pkl')))
 
         rows = []
         for path in paths:
@@ -1007,8 +1024,15 @@ class SpectroscopyAnalysis:
                              'reason': str(error), 'path': path})
                 continue
 
-            usable, _, reason = self.cache_entry_status(
-                analysis_object, payload['run'], cache_dir=cache_dir, experiment=experiment)
+            # judged from the file itself, so no experiment is needed to list a directory
+            if not payload.get('complete', False):
+                usable, reason = False, ('cached run is incomplete (%s of %s batches)'
+                                         % (payload.get('n_batches'), payload.get('n_batches_expected')))
+            else:
+                differences = self.compare_cache_config(payload.get('config', {}),
+                                                        self.cache_config(analysis_object))
+                usable = not differences
+                reason = 'ok' if usable else 'config differs: ' + '; '.join(differences)
             row = {'run': payload['run'],
                    'sample': self._normalize_sample(payload.get('sample')),
                    'batches': payload['n_batches'],
@@ -1081,8 +1105,9 @@ class SpectroscopyAnalysis:
         key : str
             The key for which unique values are to be binned.
         """
-        vals = getattr(run,key)
-        run.scanvar_bins = np.unique(vals)
+        vals = np.asarray(getattr(run,key), dtype=float)
+        # a NaN scan value is a missing readback, not a setpoint
+        run.scanvar_bins = np.unique(vals[np.isfinite(vals)])
         bins_centered, run.scanvar_indices = self.center_binning(vals, run.scanvar_bins)
         run.scanvar_indices = run.scanvar_indices - 1
 
@@ -1234,6 +1259,14 @@ class SpectroscopyAnalysis:
         axis2_indices = getattr(run, axis2_key_indices)#digitized indices from detector
         
         reduced_std = np.zeros_like(reduced_array)
+
+        # Shots outside either axis (index -1 or n, including NaN readbacks) are dropped,
+        # as in reduce_detector_1D: np.add.at wrapped -1 into the last bin and raised on n.
+        in_range = ((axis1_indices >= 0) & (axis1_indices < axis1_bins.shape[0])
+                    & (axis2_indices >= 0) & (axis2_indices < axis2_bins.shape[0]))
+        axis1_indices = axis1_indices[in_range]
+        axis2_indices = axis2_indices[in_range]
+        detector = detector[in_range]
         
         unique_indices = np.column_stack((axis1_indices, axis2_indices))
 
@@ -1301,10 +1334,10 @@ class SpectroscopyAnalysis:
         shot_mask=getattr(run,shot_mask_key)
         count_before=np.sum(shot_mask)
         filter_mask=getattr(run,filter_key)
-        filtered_shot_mask=shot_mask * (filter_mask>threshold)
+        filtered_shot_mask=shot_mask * (~np.isnan(filter_mask))
         count_after=np.sum(filtered_shot_mask)
         setattr(run,shot_mask_key,filtered_shot_mask)
-        run.update_status('Mask: %s has been filtered on %s by minimum threshold: %0.3f\nShots removed: %d' % (shot_mask_key,filter_key,threshold,count_before-count_after))
+        run.update_status('Mask: %s has been filtered for NaN values of %s\nShots removed: %d' % (shot_mask_key,filter_key,count_before-count_after))
 
     
     def filter_detector_adu(self,run,detector,adu_threshold=3.0):
@@ -1974,10 +2007,16 @@ class XESAnalysis(SpectroscopyAnalysis):
         if norm_std is not None and counts is not None:
             n = np.where(np.asarray(counts) > 1, counts, np.nan)
             setattr(run, detector_key + '_normalized_std', norm_std / np.sqrt(n)[:, np.newaxis])
-        elif hasattr(run, detector_key + '_std'):
-            std = getattr(run, detector_key + '_std')
-            setattr(run, detector_key + '_normalized_std', np.divide(std, row_sum[:,np.newaxis]))
-            run.update_status('No %s_norm_std available; %s_normalized_std falls back to _std/row_sum, which ignores the correlation with the normalizer and overstates the noise.' % (detector_key, detector_key))
+        elif hasattr(run, detector_key + '_err') or hasattr(run, detector_key + '_std'):
+            # _err is the error on the stored (summed) spectrum; _std is the per-shot
+            # spread, sqrt(shots) too small for a sum, so it is only the last resort
+            err_key = detector_key + ('_err' if hasattr(run, detector_key + '_err') else '_std')
+            err = np.asarray(getattr(run, err_key), dtype=float)
+            setattr(run, detector_key + '_normalized_std', np.divide(err, row_sum[:,np.newaxis]))
+            note = ', which ignores the correlation with the normalizer and overstates the noise'
+            if err_key.endswith('_std'):
+                note = ', which is a per-shot spread and so too small by sqrt(shots) for a summed spectrum'
+            run.update_status('No %s_norm_std available; %s_normalized_std falls back to %s/row_sum%s.' % (detector_key, detector_key, err_key, note))
     def make_energy_axis(self, run, energy_axis_length, A, R, mm_per_pixel=0.05, d=0.895, name=None):
         """
         Determination of energy axis by pixels and crystal configuration
@@ -2087,7 +2126,7 @@ class XESAnalysis(SpectroscopyAnalysis):
         setattr(run,  f"{detector_key}_scanvar_reduced_spectrum_std", spectrum_std)
 
         # Update status
-        run.update_status(f'Detector binned in time into key: {detector_key}_scanvar_reduced. Shots per bin: {counts.min()} to {counts.max()}')
+        run.update_status(f'Detector binned by scan variable into key: {detector_key}_scanvar_reduced. Shots per bin: {counts.min()} to {counts.max()}')
 
     def pool_batch_statistics(self, runs, data_key, std_key, count_key, norm_std_key=None):
         """
@@ -2099,7 +2138,7 @@ class XESAnalysis(SpectroscopyAnalysis):
         weighted average of variances:
 
             N_i     = sum_m n_mi
-            sig^2_i = sum_m (n_mi-1) sig^2_mi / sum_m (n_mi-1)
+            sig^2_i = sum_m n_mi sig^2_mi / sum_m (n_mi-1)    (sig_mi: ddof=0 spread of batch m)
             err_i   = sig_i * sqrt(N_i)
 
         Adding the batch spreads in quadrature instead - sqrt(sum_m sig^2_mi) - gives
@@ -2147,23 +2186,32 @@ class XESAnalysis(SpectroscopyAnalysis):
             # A batch needs two shots in a bin to say anything about the spread.
             # Contribute nothing from the others rather than letting a NaN or a
             # spurious zero propagate into the pool.
-            weight = np.where(n > 1, n - 1, 0.0)
-            contrib = np.nan_to_num(std**2, nan=0.0) * weight[:, np.newaxis]
+            # Batch spreads are population (ddof=0) standard deviations, so the sum of
+            # squares of batch m is n_m * sig_m^2 and the unbiased pooled variance is
+            # sum_m n_m sig_m^2 / sum_m (n_m - 1). Weighting sig_m^2 by (n_m - 1) instead
+            # biased the error low by n_m/(n_m - 1). Bins with fewer than two shots in a
+            # batch contribute nothing rather than a NaN or a spurious zero.
+            std = np.asarray(std, dtype=float)
+            shape = (n.shape[0],) + (1,) * (std.ndim - 1)
+            weight = np.where(n > 1, n, 0.0).reshape(shape)
+            contrib = np.nan_to_num(std**2, nan=0.0) * weight
             var_num = contrib if var_num is None else var_num + contrib
-            dof = weight.copy() if dof is None else dof + weight
+            dof_m = np.where(n > 1, n - 1, 0.0)
+            dof = dof_m.copy() if dof is None else dof + dof_m
 
             if norm_std_key is not None:
                 norm_std = getattr(run, norm_std_key, None)
                 if norm_std is not None:
-                    norm_contrib = np.nan_to_num(norm_std**2, nan=0.0) * weight[:, np.newaxis]
+                    norm_contrib = np.nan_to_num(np.asarray(norm_std, dtype=float)**2, nan=0.0) * weight
                     norm_var_num = norm_contrib if norm_var_num is None else norm_var_num + norm_contrib
 
         if summed is None:
             return None
 
-        safe_dof = np.where(dof > 0, dof, np.nan)[:, np.newaxis]
+        shape = (dof.shape[0],) + (1,) * (var_num.ndim - 1)
+        safe_dof = np.where(dof > 0, dof, np.nan).reshape(shape)
         pooled_std = np.sqrt(var_num / safe_dof)
-        scale = np.sqrt(np.where(counts > 0, counts, np.nan))[:, np.newaxis]
+        scale = np.sqrt(np.where(counts > 0, counts, np.nan)).reshape(shape)
 
         result = {'summed': summed,
                   'std': pooled_std,
@@ -2450,6 +2498,109 @@ class XESAnalysis(SpectroscopyAnalysis):
                 setattr(analysis_object, key, value)
         return results
 
+    def combine_rixs_batches(self, analysis_object, runs=None, store=True):
+        """
+        Sum RIXS planes over shot batches, the counterpart of combine_runs for the
+        RIXSBatchAnalysis controllers.
+
+        Each batch carries, per ROI and laser arm, the emission spectra summed per
+        incident-energy bin (`..._reduced_energy_binned`, or per time and energy bin,
+        `..._reduced_time_energy_binned`), the shots per bin and the per-shot spread.
+        Sums and counts add over batches; the spreads pool element by element as in
+        pool_batch_statistics, so the error on the summed plane is the pooled per-shot
+        spread times sqrt(shots).
+
+        Parameters
+        ----------
+        analysis_object : BatchAnalysis
+            Carries the batches to combine in `analyzed_runs`.
+        runs : list, optional
+            Batches to combine. Defaults to `analysis_object.analyzed_runs`.
+        store : bool, optional
+            Whether to setattr the results onto `analysis_object` (default True).
+
+        Returns
+        -------
+        dict
+            `<roi>_summed_laser_on`, `<roi>_summed_laser_off`, their `_std`, `_err` and
+            `_bincount`, plus `energy_bins`, `time_bins` (2D only), `roi_list` and any
+            `<roi>_energy`. No area normalization is applied: a RIXS plane is
+            normalized per incident energy by the user, not per spectrum.
+
+        Raises
+        ------
+        ValueError
+            If there are no batches or the batches do not share one energy (and time)
+            axis.
+        """
+        if runs is None:
+            runs = analysis_object.analyzed_runs
+        runs = list(runs)
+        if not runs:
+            raise ValueError('No shot batches to combine.')
+
+        for axis in ('energy_bins', 'time_bins'):
+            reference = getattr(runs[0], axis, None)
+            for batch in runs[1:]:
+                value = getattr(batch, axis, None)
+                if (reference is None) != (value is None) or (
+                        reference is not None and not self._config_values_equal(reference, value)):
+                    raise ValueError('Run %s batch %s-%s has a different %s from run %s; reprocess the '
+                                     'runs with one shared axis (set energy_bins or time_bins).'
+                                     % (batch.run_number, batch.start_index, batch.end_index, axis,
+                                        runs[0].run_number))
+
+        suffixes = ('_simultaneous_laser_reduced_time_energy_binned', '_simultaneous_laser_reduced_energy_binned')
+        roi_list, suffix = [], None
+        for candidate in suffixes:
+            names = sorted({name[:-len(candidate)] for batch in runs for name in vars(batch) if name.endswith(candidate)},
+                           key=lambda s: int(s.split('_')[-1]) if s.split('_')[-1].isdigit() else 0)
+            if names:
+                roi_list, suffix = names, candidate
+                break
+        if not roi_list:
+            raise ValueError('No RIXS planes (*_reduced_energy_binned or *_reduced_time_energy_binned) on the batches.')
+        binned = suffix[len('_simultaneous_laser_reduced'):]   # '_energy_binned' or '_time_energy_binned'
+
+        results = {'roi_list': roi_list, 'energy_bins': np.asarray(runs[0].energy_bins)}
+        if getattr(runs[0], 'time_bins', None) is not None:
+            results['time_bins'] = np.asarray(runs[0].time_bins)
+
+        for roi in roi_list:
+            for arm, name in (('simultaneous_laser', 'on'), ('xray_not_laser', 'off')):
+                label = '%s_%s_reduced' % (roi, arm)
+                summed = counts = var_num = dof = None
+                for batch in runs:
+                    data = getattr(batch, label + binned, None)
+                    if data is None:
+                        continue
+                    data = np.asarray(data, dtype=float)
+                    n = np.asarray(getattr(batch, label + '_bincount'), dtype=float)
+                    std = np.asarray(getattr(batch, label + '_std'), dtype=float)
+                    n = np.broadcast_to(n.reshape(n.shape + (1,) * (data.ndim - n.ndim)), data.shape)
+                    # unbiased pooling of ddof=0 batch spreads, as in pool_batch_statistics
+                    contrib = np.nan_to_num(std**2, nan=0.0) * np.where(n > 1, n, 0.0)
+                    weight = np.where(n > 1, n - 1, 0.0)
+                    summed = data.copy() if summed is None else summed + data
+                    counts = n.copy() if counts is None else counts + n
+                    var_num = contrib if var_num is None else var_num + contrib
+                    dof = weight.copy() if dof is None else dof + weight
+                if summed is None:
+                    continue
+                pooled_std = np.sqrt(var_num / np.where(dof > 0, dof, np.nan))
+                results[roi + '_summed_laser_' + name] = summed
+                results[roi + '_summed_laser_%s_bincount' % name] = counts
+                results[roi + '_summed_laser_%s_std' % name] = pooled_std
+                results[roi + '_summed_laser_%s_err' % name] = pooled_std * np.sqrt(np.where(counts > 0, counts, np.nan))
+            energy = getattr(runs[0], roi + '_energy', None)
+            if energy is not None:
+                results[roi + '_energy'] = energy
+
+        if store:
+            for key, value in results.items():
+                setattr(analysis_object, key, value)
+        return results
+
     def _check_cache_axes(self, reference_run, reference_batch, run, batch):
         """
         Require that two cached runs share their time, scan and energy axes.
@@ -2459,7 +2610,7 @@ class XESAnalysis(SpectroscopyAnalysis):
         correlate neighbouring bins and quietly corrupt the noise estimates that
         `XSpect_PostProcessing` depends on.
         """
-        axis_keys = ['time_bins', 'scanvar_bins']
+        axis_keys = ['time_bins', 'scanvar_bins', 'energy_bins']
         axis_keys += sorted(key for key in vars(reference_batch) if key.endswith('_energy'))
 
         for key in axis_keys:
@@ -2530,7 +2681,7 @@ class XESAnalysis(SpectroscopyAnalysis):
             incomplete, or if the runs disagree on their time or energy axes.
         """
         if runs is None:
-            paths = sorted(glob.glob(os.path.join(cache_dir, '*_Run[0-9][0-9][0-9][0-9].pkl')))
+            paths = sorted(glob.glob(os.path.join(cache_dir, '*_Run[0-9][0-9][0-9][0-9]*.pkl')))
             if not paths:
                 raise FileNotFoundError('No run caches found in %s' % cache_dir)
         else:
@@ -2552,6 +2703,15 @@ class XESAnalysis(SpectroscopyAnalysis):
         for path in paths:
             payload = self.load_run_cache(path)
             run = payload['run']
+
+            if (reference is None and getattr(analysis_object, 'increment', None) is None
+                    and payload.get('config', {}).get('increment') is not None):
+                # fresh kernel: take the batch size from the first cache, then hold every
+                # other run to it
+                analysis_object.increment = payload['config']['increment']
+                current_config = self.cache_config(analysis_object)
+                self._cache_status(analysis_object, 'Adopted increment %s from the cache of run %s'
+                                   % (analysis_object.increment, run))
 
             if not payload.get('complete', False) and not allow_incomplete:
                 raise ValueError(
@@ -2610,7 +2770,7 @@ class XESAnalysis(SpectroscopyAnalysis):
         # post-processing reads time_bins off the object, so restore both from the
         # cache in case the merge is happening in a freshly built object.
         for key in ('rois', 'time_bins'):
-            if key in current_config:
+            if current_config.get(key) is not None:
                 setattr(analysis_object, key, current_config[key])
         analysis_object.cache_merged_runs = merged_runs
         analysis_object.cache_merged_samples = merged_samples
@@ -2702,6 +2862,13 @@ class XASAnalysis(SpectroscopyAnalysis):
         energy_indices = getattr(run, energy_bin_key_indices)#digitized indices from detector
         reduced_array = np.zeros((np.shape(run.time_bins)[0], np.shape(run.energy_bins)[0]))
         reduced_std = np.zeros_like(reduced_array)
+
+        # drop shots outside either axis rather than wrapping index -1 into the last bin
+        in_range = ((timing_indices >= 0) & (timing_indices < reduced_array.shape[0])
+                    & (energy_indices >= 0) & (energy_indices < reduced_array.shape[1]))
+        timing_indices = timing_indices[in_range]
+        energy_indices = energy_indices[in_range]
+        detector = detector[in_range]
         
         unique_indices = np.column_stack((timing_indices, energy_indices))
 
@@ -2789,24 +2956,22 @@ class XASAnalysis(SpectroscopyAnalysis):
         detector = getattr(run, detector_key)
         time_bins=run.time_bins
         indices = getattr(run, timing_bin_key_indices)#digitized indices from detector
-        reduced_array = np.zeros(np.shape(time_bins)[0])
+        expected_length = np.shape(time_bins)[0]
+        # drop shots outside the time axis; the detector used to be added twice here,
+        # and average=True divided by an all-zero count array
+        in_range = (indices >= 0) & (indices < expected_length)
+        indices = indices[in_range]
+        detector = detector[in_range]
+        reduced_array = np.zeros(expected_length)
         np.add.at(reduced_array, indices, detector)
-
-        reduced_std = np.zeros_like(reduced_array)
-        counts = np.zeros_like(reduced_array)
-
-        # counts = np.bincount(indices)
+        counts = np.bincount(indices, minlength=expected_length)[:expected_length].astype(float)
         if average:
-            np.add.at(reduced_array, indices, detector)
-            reduced_array /= counts[:, None]
-        else:
-            np.add.at(reduced_array, indices, detector)
+            reduced_array = reduced_array / np.where(counts > 0, counts, np.nan)
 
-        expected_length = len(run.time_bins)
+        reduced_std = np.full(expected_length, np.nan)
         for i in np.arange(expected_length):
-            mask = (indices == i)
-            reduced_std[i] = np.nanstd(detector[indices == i][:], axis = 0)
-            counts[i] = np.nansum(mask)
+            if counts[i] > 1:
+                reduced_std[i] = np.nanstd(detector[indices == i], axis = 0)
 
         setattr(run, detector_key+'_time_binned', reduced_array)
         setattr(run, detector_key+'_bincount', counts)

@@ -278,9 +278,12 @@ class post_analysis(analysis_functions):
 
         if method == 'pre_t0':
             difference = fetch('_summed_difference_normalized')
-            pre = time_bins < t0
+            if difference is None:
+                raise ValueError('%s_summed_difference_normalized is missing; run combine_runs first.' % roi)
+            # an empty time bin is all NaN and must not count as a pre-t0 measurement
+            pre = (time_bins < t0) & np.isfinite(difference).any(axis = 1)
             if np.sum(pre) < 2:
-                raise ValueError('Only %d time bin(s) below t0=%g ps; the pre-t0 noise floor '
+                raise ValueError('Only %d populated time bin(s) below t0=%g ps; the pre-t0 noise floor '
                                  'needs at least 2. Widen mintime or raise t0.' % (np.sum(pre), t0))
             per_energy = np.sqrt(np.nanmean(difference[pre, :]**2, axis = 0))
             noise = float(np.sqrt(np.nanmean(difference[pre, lo:hi]**2)))
@@ -311,6 +314,8 @@ class post_analysis(analysis_functions):
 
         elif method == 'analytic':
             std = fetch('_summed_difference_normalized_std')
+            if std is None:
+                raise ValueError('%s_summed_difference_normalized_std is missing; run combine_runs first.' % roi)
             per_energy = np.sqrt(np.nanmean(std**2, axis = 0))
             noise = float(np.sqrt(np.nanmean(std[:, lo:hi]**2)))
 
@@ -361,22 +366,31 @@ class post_analysis(analysis_functions):
         lo, hi = self._energy_window_indices(energy, energy_window)
 
         if combined is not None:
-            difference = combined[roi + '_summed_difference_normalized']
+            difference = combined.get(roi + '_summed_difference_normalized')
         else:
-            difference = getattr(experiment, roi + '_summed_difference_normalized')
+            difference = getattr(experiment, roi + '_summed_difference_normalized', None)
+        if difference is None:
+            raise ValueError('%s_summed_difference_normalized is missing; run combine_runs first.' % roi)
 
-        trace = np.nansum(difference[:, lo:hi], axis = 1)
-        post = time_bins >= t0
-        pre = time_bins < t0
+        window = difference[:, lo:hi]
+        # an empty time bin is all NaN; keep it NaN instead of letting nansum turn it into 0
+        trace = np.where(np.isfinite(window).any(axis = 1), np.nansum(window, axis = 1), np.nan)
+        populated = np.isfinite(trace)
+        post = (time_bins >= t0) & populated
+        pre = (time_bins < t0) & populated
+        if not post.any():
+            raise ValueError('No populated time bin at or after t0=%g ps (time axis %g to %g ps).'
+                             % (t0, time_bins.min(), time_bins.max()))
 
         signal = float(np.nanmean(trace[post]))
         signal_max = float(trace[post][np.nanargmax(np.abs(trace[post]))])
 
         if noise is None:
             if np.sum(pre) < 2:
-                raise ValueError('Only %d time bin(s) below t0=%g ps; need at least 2 to measure '
+                raise ValueError('Only %d populated time bin(s) below t0=%g ps; need at least 2 to measure '
                                  'the pre-t0 noise, or pass noise= explicitly.' % (np.sum(pre), t0))
-            noise = float(np.nanstd(trace[pre]))
+            # sample standard deviation: the pre-t0 mean comes from the same few points
+            noise = float(np.nanstd(trace[pre], ddof = 1))
 
         return {'signal': signal, 'signal_max': signal_max, 'noise': noise,
                 'snr': abs(signal) / noise if noise > 0 else np.nan,
