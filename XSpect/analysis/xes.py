@@ -90,13 +90,17 @@ def make_energy_axis(run, **kwargs):
 
     if n_pixels is None and detector_key is not None:
         det = getattr(run, detector_key, None)
-        if det is not None:
-            n_pixels = det.shape[-1] if det.ndim >= 1 else 100
-        else:
-            n_pixels = 100
+        if det is None:
+            # No detector yet (the batched path pre-runs the pipeline without detector
+            # data). Inventing a 100-pixel axis here would be injected into every batch
+            # and shadow the real one, so leave the axis to the batches.
+            run.update_status(f"make_energy_axis: {detector_key} not loaded, axis deferred")
+            return
+        n_pixels = det.shape[-1] if det.ndim >= 1 else None
 
     if n_pixels is None:
-        n_pixels = 100
+        run.update_status("make_energy_axis: no detector_key or n_pixels given, skipped")
+        return
 
     hc = 12398.42  # eV * Angstrom
     gl = np.arange(n_pixels, dtype=np.float64) * mm_per_pixel
