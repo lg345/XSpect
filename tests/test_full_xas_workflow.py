@@ -79,13 +79,13 @@ def test_xas_workflow_executes(xas_yaml_path):
     epix_result = run.epix_ROI_1_simultaneous_laser_time_energy_binned
     assert epix_result.ndim == 3
     assert epix_result.shape[0] == 15  # time bins
-    assert epix_result.shape[1] == 51  # energy bins (len(ccm_bins))
+    assert epix_result.shape[1] == 50  # energy bins (len(ccm_energies))
     assert epix_result.shape[2] == 60  # pixels
 
     # IPM is scalar: (time_bins x energy_bins)
     ipm_result = run.ipm_simultaneous_laser_time_energy_binned
     assert ipm_result.ndim == 2
-    assert ipm_result.shape == (15, 51)
+    assert ipm_result.shape == (15, 50)
 
 
 def test_xas_ccm_axis_correct(xas_yaml_path):

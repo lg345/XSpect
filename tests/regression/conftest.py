@@ -31,7 +31,12 @@ def _load_reference(name):
             f"Reference file {name} not found. "
             f"Run `python tests/regression/generate_references.py` on S3DF to create it."
         )
-    return dict(np.load(path, allow_pickle=True))
+    reference = dict(np.load(path, allow_pickle=True))
+    # generate_references stores the run count as a 1-element array; numpy >= 2.5
+    # refuses int() on anything but a 0-d array, so unwrap it here
+    if "_n_runs" in reference:
+        reference["_n_runs"] = int(np.asarray(reference["_n_runs"]).reshape(-1)[0])
+    return reference
 
 
 @pytest.fixture(scope="module")

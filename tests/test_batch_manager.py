@@ -55,8 +55,9 @@ def test_reconverge_multiple_batches():
         {"a": 30, "b": 40},
     ]
     merged = reconverge_results(batch_results)
-    assert merged["a"] == [10, 30]
-    assert merged["b"] == [20, 40]
+    # batches are summed: spectra from disjoint shot sets add
+    assert merged["a"] == 40
+    assert merged["b"] == 60
 
 
 def test_reconverge_empty():
@@ -69,15 +70,24 @@ def test_reconverge_partial_keys():
         {"a": 3},
     ]
     merged = reconverge_results(batch_results)
-    assert merged["a"] == [1, 3]
+    assert merged["a"] == 4
     assert merged["b"] == 2
 
 
 def test_run_batched_single_core(mock_run):
+    # run_batched hands back only the attributes a step creates on the batch run
+    # (run.results is pre-existing and therefore not collected), summed over batches
+    from XSpect.analysis.registry import register_step, _STEP_REGISTRY
+
+    if "placeholder_set_attr" not in _STEP_REGISTRY:
+        @register_step("placeholder_set_attr")
+        def placeholder_set_attr(run, on=None, value=0, **kwargs):
+            setattr(run, f"{on or 'data'}_added", value)
+
     mock_run.total_shots = 100
-    steps = [StepConfig(step="placeholder_add", args={"on": "test", "value": 5})]
+    steps = [StepConfig(step="placeholder_set_attr", args={"on": "test", "value": 5})]
     run_batched(mock_run, steps, cores=1, batch_size=50)
-    assert "test.added" in mock_run.results
+    assert mock_run.test_added == 10  # two batches of 50 shots, 5 each
 
 
 def test_run_batched_no_total_shots(mock_run):

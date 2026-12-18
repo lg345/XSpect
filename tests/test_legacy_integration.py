@@ -328,3 +328,222 @@ def test_virtual_read_skips_plain_datasets(tmp_path):
     S.write_run(tmp_path, 3, n=20)
     with h5py.File(S.run_path(tmp_path, 3), "r") as fh:
         assert model_run._plan_virtual_read(fh, "ipm4/sum") is None
+
+
+# --- fixes made while integrating the merged branches ------------------------
+
+
+def rixs_controller(cls, cache_dir):
+    rixs = cls()
+    rixs.set_key_aliases(S.KEYS, S.NAMES)
+    rixs.key_epix = ["epix_2/ROI_area"]
+    rixs.friendly_name_epix = ["epix"]
+    rixs.rois = [[0, 10], [15, 25]]
+    rixs.combine_rois = False
+    rixs.adu_cutoff = 0.5
+    rixs.angle = [0, 1]
+    rixs.crystal_dict = [
+        dict(crystal="LiNbO3", h=2, k=3, l=4, radius=250, detector_distance=44.35),
+        dict(crystal="Ge", h=6, k=2, l=0, radius=250, detector_distance=44.85),
+    ]
+    rixs.add_filter("xray", "ipm", 1.0e3)
+    rixs.add_filter("simultaneous", "ipm", 1.0e3)
+    rixs.cache_dir = str(cache_dir)
+    rixs.runs = [1, 2]
+    return rixs
+
+
+def test_rixs_2d_batches_share_the_run_energy_axis_and_combine(experiment, tmp_path):
+    # a 600-shot batch sees only part of the 11-step energy scan; every batch must
+    # still be binned onto the whole run's setpoints so the batches can be summed
+    rixs = rixs_controller(C.RIXSBatchAnalysis_2D, tmp_path)
+    rixs.time_bins = np.arange(-1.0, 9.0, 2.0)
+    rixs.primary_analysis_parallel_range(CORES, experiment, increment=600, tasktimeout=TIMEOUT)
+    assert no_batch_errors(rixs) == []
+    assert len(rixs.analyzed_runs) == 4
+    for batch in rixs.analyzed_runs:
+        np.testing.assert_array_equal(batch.energy_bins, S.ENERGY_SETPOINTS)
+        assert batch.epix_ROI_1_simultaneous_laser_reduced_time_energy_binned.shape == (5, 11, S.ROWS)
+        assert batch.epix_ROI_2_xray_not_laser_reduced_time_energy_binned.shape == (5, 11, S.ROWS)
+    on = rixs.epix_ROI_1_summed_laser_on
+    assert on.shape == (5, 11, S.ROWS)
+    np.testing.assert_allclose(on, sum(b.epix_ROI_1_simultaneous_laser_reduced_time_energy_binned
+                                       for b in rixs.analyzed_runs))
+    assert rixs.epix_ROI_1_summed_laser_off_err.shape == on.shape
+    assert rixs.analyzed_runs[0].epix_ROI_1_energy.shape == (S.ROWS,)
+
+
+def test_rixs_1d_runs_without_a_time_axis(experiment):
+    rixs = rixs_controller(C.RIXSBatchAnalysis_1D, "unused")
+    f = rixs.primary_analysis(experiment, 1)
+    assert f.epix_ROI_1_simultaneous_laser_reduced_energy_binned.shape == (len(S.ENERGY_SETPOINTS), S.ROWS)
+    assert f.epix_ROI_2_xray_not_laser_reduced_energy_binned.shape == (len(S.ENERGY_SETPOINTS), S.ROWS)
+    assert not hasattr(f, "time_bins")
+    # every laser-on shot that passed the ipm filter lands in some energy bin
+    assert f.epix_ROI_1_simultaneous_laser_reduced_bincount.sum() > 0.4 * 1200
+
+
+def test_rixs_scattering_normalization_no_longer_crashes_on_a_name_error(experiment):
+    rixs = rixs_controller(C.RIXSBatchAnalysis_2D, "unused")
+    rixs.time_bins = np.arange(-1.0, 9.0, 2.0)
+    rixs.scattering = True
+    out = rixs.primary_analysis_range(experiment, 1, (0, 599))
+    # the synthetic file has no scattering key, so the failure must now be the missing key
+    assert isinstance(out, dict) and "component not found" in out["error"]
+
+
+def test_static_xas_matches_the_1d_energy_controller(experiment):
+    static = xas_controller(C.XASBatchAnalysis).primary_analysis_static(experiment, 1)
+    energy = xas_controller(C.XASBatchAnalysis_1D_energy)
+    energy.primary_analysis_loop(experiment)
+    for key in ("epix_simultaneous_laser_energy_binned", "epix_xray_not_laser_energy_binned",
+                "ipm_simultaneous_laser_energy_binned", "ipm_xray_not_laser_energy_binned",
+                "epix_xray_not_laser_bincount"):
+        np.testing.assert_array_equal(getattr(static, key), getattr(energy.analyzed_runs[0], key))
+
+
+def test_missing_time_axis_raises_a_clear_error(experiment):
+    xas = xas_controller(C.XASBatchAnalysis)
+    with pytest.raises(ValueError, match="time_bins"):
+        xas.primary_analysis_loop(experiment)
+
+
+def test_shot_batches_cover_every_shot(experiment, tmp_path):
+    # ranges are inclusive (first, last); the batch slice used to stop one short
+    xes = xes_controller(tmp_path)
+    xes.cache_results = False
+    xes.runs = [1]
+    xes.primary_analysis_parallel_range(CORES, experiment, increment=500, tasktimeout=TIMEOUT)
+    assert [(b.start_index, b.end_index) for b in xes.analyzed_runs] == [(0, 500), (500, 1000), (1000, 1200)]
+    whole = xes_controller(tmp_path)
+    f = whole.primary_analysis(experiment, 1)
+    np.testing.assert_allclose(sum(b.epix_ROI_1_simultaneous_laser_reduced_time_binned for b in xes.analyzed_runs),
+                               f.epix_ROI_1_simultaneous_laser_reduced_time_binned)
+    np.testing.assert_array_equal(sum(b.epix_ROI_1_simultaneous_laser_reduced_bincount for b in xes.analyzed_runs),
+                                  f.epix_ROI_1_simultaneous_laser_reduced_bincount)
+
+
+def test_filter_nan_drops_nan_shots():
+    run = type("Run", (), {"update_status": lambda self, msg: None})()
+    run.xray = np.ones(5, dtype=int)
+    run.ipm = np.array([1.0, np.nan, 3.0, np.nan, 5.0])
+    XESAnalysis().filter_nan(run, "xray", "ipm")
+    np.testing.assert_array_equal(run.xray, [1, 0, 1, 0, 1])
+
+
+# --- second wave: axes on the parent, cache config, pooled statistics ----------
+
+
+def test_parallel_range_builds_the_time_axis_on_the_parent(experiment, tmp_path):
+    # mintime/maxtime/time_step used to be turned into time_bins only inside the Pool
+    # workers, leaving the parent with time_bins=None for the cache and post-processing
+    from XSpect.XSpect_PostProcessing import post_analysis
+
+    xes = xes_controller(tmp_path)
+    xes.time_bins = None
+    xes.mintime, xes.maxtime, xes.time_step = -1.0, 8.0, 1.0
+    xes.cache_results = False
+    xes.runs = [1]
+    xes.primary_analysis_parallel_range(CORES, experiment, increment=400, tasktimeout=TIMEOUT)
+    assert xes.time_bins is not None and len(xes.time_bins) == 10
+    config = XESAnalysis().cache_config(xes)
+    assert config["time_bins"] is not None and config["time_step"] == 1.0
+    assert "end_index" in config
+    # synthetic delays span -1 to 9 ps, so t0=1 leaves two populated pre-t0 bins
+    floor = post_analysis().noise_floor(xes, "epix_ROI_1", t0=1.0, method="pre_t0")
+    assert np.isfinite(floor["noise"])
+
+
+def test_cache_notices_a_time_step_change(experiment, tmp_path):
+    coarse = xes_controller(tmp_path)
+    coarse.time_bins = None
+    coarse.mintime, coarse.maxtime, coarse.time_step = -1.0, 8.0, 1.0
+    coarse.primary_analysis_cached(CORES, experiment, 400, tasktimeout=TIMEOUT)
+    assert coarse.epix_ROI_1_summed_difference_normalized.shape[0] == 10
+
+    fine = xes_controller(tmp_path)
+    fine.time_bins = None
+    fine.mintime, fine.maxtime, fine.time_step = -1.0, 8.0, 0.5
+    fine.primary_analysis_cached(CORES, experiment, 400, tasktimeout=TIMEOUT)
+    assert any("reprocessing" in s and "time" in s for s in fine.status)
+    assert fine.epix_ROI_1_summed_difference_normalized.shape[0] == 19
+
+
+def test_fresh_kernel_can_list_and_merge_caches(experiment, tmp_path):
+    first = xes_controller(tmp_path)
+    first.primary_analysis_cached(CORES, experiment, 400, tasktimeout=TIMEOUT)
+
+    # a controller that has not run yet has increment=None; the cache's batch size is adopted
+    fresh = xes_controller(tmp_path)
+    analysis = XESAnalysis()
+    rows = analysis.cache_inventory(fresh, experiment, verbose=False)
+    assert [row["run"] for row in rows] == [1, 2] and all(row["usable"] for row in rows)
+    rows_no_experiment = analysis.cache_inventory(fresh, verbose=False)
+    assert all(row["usable"] for row in rows_no_experiment)
+    analysis.merge_run_caches(fresh, runs=[1, 2], cache_dir=str(tmp_path), experiment=experiment)
+    assert fresh.increment == 400
+    np.testing.assert_array_equal(fresh.epix_ROI_1_summed_difference_normalized,
+                                  first.epix_ROI_1_summed_difference_normalized)
+    # a different batch size, once set, is still a config mismatch
+    other = xes_controller(tmp_path)
+    other.increment = 300
+    other.cache_method = "primary_analysis"
+    usable, _, reason = analysis.cache_entry_status(other, 1, cache_dir=str(tmp_path), experiment=experiment)
+    assert not usable and "increment" in reason
+
+
+def test_xas_parallel_loop_runs_and_carries_the_energy_axis(experiment):
+    # imap passed the run into the experiment slot, so this always raised TypeError
+    serial = xas_controller(C.XASBatchAnalysis_1D_energy)
+    serial.primary_analysis_loop(experiment)
+    parallel = xas_controller(C.XASBatchAnalysis_1D_energy)
+    parallel.primary_analysis_parallel_loop(CORES, experiment)
+    assert len(parallel.analyzed_runs) == 2
+    np.testing.assert_array_equal(parallel.energy_bins, serial.energy_bins)
+    for a, b in zip(serial.analyzed_runs, parallel.analyzed_runs):
+        np.testing.assert_array_equal(a.epix_xray_not_laser_energy_binned, b.epix_xray_not_laser_energy_binned)
+
+
+def test_pooled_batch_statistics_are_unbiased():
+    rng = np.random.default_rng(1)
+    shots = rng.normal(5.0, 2.0, size=(300, 3))      # 300 shots in one bin, 3 pixels
+    batches = []
+    for part in (shots[:100], shots[100:]):
+        b = type("Batch", (), {})()
+        b.summed = part.sum(axis=0)[None, :]
+        b.std = part.std(axis=0, ddof=0)[None, :]
+        b.count = np.array([part.shape[0]])
+        batches.append(b)
+    pooled = XESAnalysis().pool_batch_statistics(batches, "summed", "std", "count")
+    n1, n2 = 100, 200
+    expected = np.sqrt((n1 * batches[0].std**2 + n2 * batches[1].std**2) / (n1 + n2 - 2))
+    np.testing.assert_allclose(pooled["std"], expected)
+    np.testing.assert_allclose(pooled["err"], expected * np.sqrt(300))
+    # within-batch pooling of ddof=0 spreads must not be biased low against the sample spread
+    assert np.all(pooled["std"] > 0.98 * shots.std(axis=0, ddof=1))
+
+
+def test_static_xas_honors_user_energy_bins(experiment):
+    xas = xas_controller(C.XASBatchAnalysis)
+    xas.energy_bins = S.ENERGY_SETPOINTS[::2]
+    f = xas.primary_analysis_static(experiment, 1)
+    assert f.epix_xray_not_laser_energy_binned.shape == (6,)
+    np.testing.assert_array_equal(f.energy_bins, S.ENERGY_SETPOINTS[::2])
+
+
+def test_snr_window_keeps_empty_time_bins_nan():
+    from XSpect.XSpect_PostProcessing import post_analysis
+
+    run = type("Run", (), {})()
+    run.epix_ROI_1_energy = np.arange(40.0)
+    exp = type("Exp", (), {})()
+    exp.analyzed_runs = [run]
+    exp.time_bins = np.arange(-3.0, 7.0, 1.0)
+    diff = np.zeros((10, 40))
+    diff[:3] = np.random.default_rng(0).normal(0, 1e-3, (3, 40))   # pre-t0 noise
+    diff[5] = np.nan                                               # an empty delay bin
+    diff[3:] += 0.01
+    diff[5] = np.nan
+    exp.epix_ROI_1_summed_difference_normalized = diff
+    out = post_analysis().snr_window(exp, "epix_ROI_1", [10, 20], t0=0.0)
+    assert np.isnan(out["trace"][5]) and np.isfinite(out["snr"])
