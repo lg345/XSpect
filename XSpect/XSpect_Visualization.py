@@ -612,6 +612,14 @@ class XESVisualization(SpectroscopyVisualization):
                         plt.legend()
                     plt.tight_layout()
 
+def _runs_share_energy_axis(runs):
+    """True when every run carries the same energy axis (energy_bins, or the pre-rename ccm_bins)."""
+    bins = [getattr(run, 'energy_bins', getattr(run, 'ccm_bins', None)) for run in runs]
+    if not bins or bins[0] is None:
+        return False
+    return all(b is not None and np.shape(b) == np.shape(bins[0]) and np.array_equal(b, bins[0]) for b in bins)
+
+
 def _first_attr(obj, *names):
     """
     Return the first attribute of ``obj`` found among ``names``.
@@ -770,14 +778,17 @@ class XASVisualization(SpectroscopyVisualization):
             # instead, which is exact when every run was binned onto the same axis.
             axes = [getattr(run, 'energies', getattr(run, 'ccm_energies', None)) for run in xas_analysis.analyzed_runs]
             if any(axis is None for axis in axes) or not _interp2d_available():
-                first = getattr(xas_analysis.analyzed_runs[0], 'energy_bins', None)
-                same_axis = first is not None and all(
-                    getattr(run, 'energy_bins', None) is not None and np.array_equal(run.energy_bins, first)
-                    for run in xas_analysis.analyzed_runs)
-                print('combine_spectra: interpolation unavailable (%s); summing the runs directly%s.'
-                      % ('no per-run energies' if any(axis is None for axis in axes) else 'SciPy has no interp2d',
-                         '' if same_axis else ', although the runs do not share one energy axis'))
+                reason = 'no per-run energies' if any(axis is None for axis in axes) else 'SciPy has no interp2d'
+                if not _runs_share_energy_axis(xas_analysis.analyzed_runs):
+                    raise ValueError('combine_spectra: interpolation is unavailable (%s) and the runs were not '
+                                     'binned onto one energy axis, so their spectra cannot be summed. Set '
+                                     'energy_bins on the controller and reprocess the runs.' % reason)
+                print('combine_spectra: interpolation unavailable (%s); the runs share one energy axis and '
+                      'are summed directly.' % reason)
                 interpolate = False
+        elif not _runs_share_energy_axis(xas_analysis.analyzed_runs):
+            print('combine_spectra: WARNING the runs do not share one energy axis; summing them bin by bin '
+                  'adds unrelated energies. Set energy_bins on the controller and reprocess.')
 
         summed_laser_on = np.zeros_like(xas_laser)
         summed_laser_off = np.zeros_like(xas)

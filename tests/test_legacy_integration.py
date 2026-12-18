@@ -459,8 +459,13 @@ def test_virtual_read_plan_and_fallback(tmp_path):
         out[lo:hi + 1] = arr
     np.testing.assert_array_equal(out, data["epix_2/ROI_0_sum"])
 
-    # with fork (Linux) the parallel read must match; without it (Windows) it returns {}
+    # with fork (Linux) the parallel read must return every key; without it (Windows) it returns {}
+    import multiprocessing
     fast = model_run.read_virtual_parallel(path, list(data))
+    if "fork" in multiprocessing.get_all_start_methods():
+        assert set(fast) == set(data), "parallel read silently fell back to {}"
+    else:
+        assert fast == {}
     for key, arr in fast.items():
         np.testing.assert_array_equal(arr, data[key])
 
@@ -785,3 +790,139 @@ def test_snr_window_keeps_empty_time_bins_nan():
     exp.epix_ROI_1_summed_difference_normalized = diff
     out = post_analysis().snr_window(exp, "epix_ROI_1", [10, 20], t0=0.0)
     assert np.isnan(out["trace"][5]) and np.isfinite(out["snr"])
+
+
+# --- review follow-ups: cache validation, static dispatch, shared energy grids ----
+
+
+def test_cache_sees_a_user_filter_change(experiment, tmp_path):
+    """
+    Changing a user filter threshold (ipm 1e3 to 1.2e4) makes primary_analysis_cached
+    reprocess instead of reusing the cache, because the user's filters are part of the
+    cache config while the analysis's own delay filters are not.
+    """
+    loose = xes_controller(tmp_path)
+    loose.primary_analysis_cached(CORES, experiment, 400, tasktimeout=TIMEOUT)
+    config = XESAnalysis().cache_config(loose)
+    assert [f["FilterKey"] for f in config["user_filters"]] == ["ipm", "ipm"]
+    assert all("delays" != f["FilterKey"] for f in config["user_filters"])
+
+    tight = xes_controller(tmp_path)
+    tight.filters = []
+    tight.add_filter("xray", "ipm", 1.2e4)
+    tight.add_filter("simultaneous", "ipm", 1.2e4)
+    tight.primary_analysis_cached(CORES, experiment, 400, tasktimeout=TIMEOUT)
+    assert any("reprocessing" in s and "user_filters" in s for s in tight.status)
+    assert tight.epix_ROI_1_summed_laser_on_bincount.sum() < 0.5 * loose.epix_ROI_1_summed_laser_on_bincount.sum()
+
+
+def test_static_dispatch_does_not_need_a_time_axis(experiment, tmp_path):
+    """
+    A controller with no time configuration can still dispatch a static per-batch
+    method: _prepare_runs skips the time axis when cache_method names a static method
+    and insists on it otherwise.
+    """
+    xes = xes_controller(tmp_path)
+    xes.time_bins = None
+    xes.cache_method = "primary_analysis_static"
+    xes._prepare_runs(experiment)
+    assert xes.time_bins is None
+    xes.cache_method = "primary_analysis"
+    with pytest.raises(ValueError, match="time axis"):
+        xes._prepare_runs(experiment)
+
+    static = xes_controller(tmp_path)
+    static.time_bins = None
+    static.cache_results = False
+    static.runs = [1]
+    static.primary_analysis_parallel_range(CORES, experiment, increment=600, tasktimeout=TIMEOUT,
+                                           method=static.primary_analysis_static, combine=False)
+    assert not any("time axis" in s for s in static.status)
+
+
+def _broken_batch_method(**kwargs):
+    """A per-batch method that always fails; module level so the Pool can pickle it."""
+    raise RuntimeError("worker failure")
+
+
+def test_force_reprocess_that_loses_every_batch_raises(experiment, tmp_path):
+    """
+    When every replacement batch of a forced reprocess fails, primary_analysis_cached
+    raises instead of quietly merging the previous cache of that run.
+    """
+    first = xes_controller(tmp_path)
+    first.primary_analysis_cached(CORES, experiment, 400, tasktimeout=TIMEOUT)
+
+    again = xes_controller(tmp_path)
+    with pytest.raises(RuntimeError, match="not cached"):
+        again.primary_analysis_cached(CORES, experiment, 400, tasktimeout=TIMEOUT, force=True,
+                                      method=_broken_batch_method)
+
+
+def test_reduce_detector_2d_single_shot_bins_have_nan_spread():
+    """A time-energy bin holding one shot reports NaN spread, as the 1D reducer does, not 0."""
+    run = type("Run", (), {"update_status": lambda self, msg: None})()
+    run.sig = np.array([1.0, 2.0, 4.0, 7.0])
+    run.time_bins = np.array([0.0, 1.0])
+    run.energy_bins = np.array([0.0, 1.0])
+    run.ti = np.array([0, 0, 1, 1])
+    run.ei = np.array([0, 0, 0, 1])
+    XESAnalysis().reduce_detector_2D(run, "sig", "time_bins", "ti", "energy_bins", "ei", average=False)
+    np.testing.assert_array_equal(run.sig_bincount, [[2, 0], [1, 1]])
+    assert np.isclose(run.sig_std[0, 0], 0.5)
+    assert np.isnan(run.sig_std[1, 0]) and np.isnan(run.sig_std[1, 1]) and np.isnan(run.sig_std[0, 1])
+
+
+def test_cumulative_counts_pooled_reference_once(xes_one_pass):
+    """
+    With average_laser_off=True the pooled laser-off count is tiled into every time
+    bin; snr_vs_scans must count those shots once, not once per bin.
+    """
+    steps = XESAnalysis().combine_runs_cumulative(xes_one_pass, group_by="run", average_laser_off=True)
+    off_shots = sum(np.nansum(b.epix_ROI_1_xray_not_laser_reduced_bincount) for b in xes_one_pass.analyzed_runs)
+    assert steps[-1]["shots_laser_off"] == pytest.approx(off_shots)
+    plain = XESAnalysis().combine_runs_cumulative(xes_one_pass, group_by="run", average_laser_off=False)
+    assert plain[-1]["shots_laser_off"] == pytest.approx(off_shots)
+
+
+def test_combine_spectra_refuses_runs_on_different_energy_axes():
+    """Without interpolation, runs binned onto different energy axes cannot be summed."""
+    def fake_run(bins):
+        r = type("Run", (), {})()
+        r.energy_bins = bins
+        for key in ("on", "off", "non", "noff"):
+            setattr(r, key, np.ones((3, bins.size)))
+        return r
+    xas = type("XAS", (), {})()
+    xas.analyzed_runs = [fake_run(np.linspace(7.1, 7.2, 5)), fake_run(np.linspace(7.11, 7.21, 5))]
+    with pytest.raises(ValueError, match="one energy axis"):
+        V.XASVisualization().combine_spectra(xas, "on", "off", "non", "noff", interpolate=True)
+    xas.analyzed_runs = [fake_run(np.linspace(7.1, 7.2, 5)), fake_run(np.linspace(7.1, 7.2, 5))]
+    V.XASVisualization().combine_spectra(xas, "on", "off", "non", "noff", interpolate=True)
+    assert xas.summed_laser_on.shape == (3, 5)
+
+
+def test_xas_parallel_loop_shares_one_energy_grid(tmp_path_factory):
+    """
+    Runs with different mono setpoints are binned onto the first run's grid in the
+    parallel loop, as in the serial loop, instead of each worker deriving its own.
+    """
+    d = tmp_path_factory.mktemp("grids")
+    S.write_run(d, 1)
+    saved = S.ENERGY_SETPOINTS
+    S.ENERGY_SETPOINTS = saved[:7]
+    try:
+        S.write_run(d, 3, n=800)
+    finally:
+        S.ENERGY_SETPOINTS = saved
+    exp = S.make_experiment(d)
+    serial = xas_controller(C.XASBatchAnalysis_1D_energy)
+    serial.runs = [1, 3]
+    serial.primary_analysis_loop(exp)
+    parallel = xas_controller(C.XASBatchAnalysis_1D_energy)
+    parallel.runs = [1, 3]
+    parallel.primary_analysis_parallel_loop(CORES, exp)
+    for s_run, p_run in zip(serial.analyzed_runs, parallel.analyzed_runs):
+        np.testing.assert_array_equal(s_run.energy_bins, saved)
+        np.testing.assert_array_equal(p_run.energy_bins, saved)
+        np.testing.assert_array_equal(s_run.epix_xray_not_laser_energy_binned, p_run.epix_xray_not_laser_energy_binned)

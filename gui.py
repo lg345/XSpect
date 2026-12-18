@@ -574,10 +574,9 @@ class XSpectGUI:
 
         Delegates to ``self.layout.servable()``, which adds the layout to the
         current Bokeh document when the module runs inside a served session
-        (``panel serve``) and returns the layout itself either way. The module's
-        ``if __name__ == '__main__'`` block calls this, but ``panel serve`` executes
-        scripts under a ``bokeh_app_*`` module name, so that block does not run
-        there.
+        (``panel serve``) and returns the layout itself either way. The module-level
+        code calls this both for ``python gui.py`` and when ``panel serve`` runs the
+        file under a ``bokeh_app_*`` module name.
         """
         return self.layout.servable()
     def _toggle_num_cores_visibility(self, event):
@@ -600,9 +599,9 @@ def create_gui():
     return gui.view()
 
 # ===== For Standalone App =====
-if __name__ == '__main__':
-    gui = XSpectGUI()
+# `panel serve gui.py` runs this file under a bokeh_app_* module name, so the layout
+# has to be registered in that case as well as for `python gui.py`; an import from a
+# notebook only builds the instance.
+gui = XSpectGUI()
+if __name__ == '__main__' or __name__.startswith('bokeh_app'):
     gui.servable()
-else:
-    # When imported in Jupyter
-    gui = XSpectGUI()

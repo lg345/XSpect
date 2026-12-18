@@ -65,10 +65,10 @@ fewer than two shots, and shots outside the energy axis dropped instead of wrapp
 |---|---|
 | master, before | 116 passed, 28 failed, 5 skipped |
 | integration, before | 132 passed, 28 failed, 5 skipped |
-| integration, after | 176 passed, 3 failed (stale static XES references, see open items) |
+| integration, after | 183 passed, 3 failed (stale static XES references, see open items) |
 
-Fourteen regression tests were added to `tests/test_legacy_integration.py` for the
-fixes below.
+Twenty-one regression tests were added to `tests/test_legacy_integration.py` for the
+fixes below and the review follow-ups.
 
 ## Defects introduced by the merge, fixed
 
@@ -167,6 +167,46 @@ not produce; it reads `ipm_<arm>_scanvar_binned` now.
   `reconverge_results` sums by design, and `test_run_batched_single_core` asserted on
   `run.results`, which the batch manager never collects.
 
+## Follow-ups from the pull request review
+
+The automated review of pull request #109 raised 19 points; all were addressed
+except one that is documented instead.
+
+- **Cache validation** now records the user's shot filters (`user_filters`,
+  without the delay-range filters the analyses append themselves) and
+  `scattering` for every controller, so changing a filter threshold or the
+  normalization channel reprocesses the run. Cache version 3.
+- **Cache writing** uses a private temporary file per writer, so two analyses
+  caching the same run at once cannot corrupt each other's file.
+- **Lost batches** are reported for every submitted run, including a run with no
+  surviving batch, so `primary_analysis_cached(force=True)` raises instead of
+  merging the previous cache.
+- **Static dispatch** (`method=primary_analysis_static` or
+  `primary_analysis_static_laser`) no longer requires a time axis.
+- **Parallel XAS loops** derive the energy grid from the first run before the
+  Pool starts, as the serial loop does, and refuse to combine runs that ended up on
+  different grids.
+- **Visualization**: `combine_spectra` raises instead of summing when
+  interpolation is unavailable and the runs do not share one energy axis, and warns
+  when a plain sum would add unrelated energies.
+- **Statistics**: `reduce_detector_2D` and `reduce_detector_energy_temporal`
+  report NaN spread for single-shot bins; `combine_runs_cumulative` counts the
+  pooled laser-off reference once when `average_laser_off=True`.
+- **GUI**: `panel serve gui.py` now registers the layout (it only did so for
+  `python gui.py`).
+- **Notebooks**: `FeNO_RIXS.ipynb` resets its per-run accumulators (the saved per-run
+  files used to include every earlier run); the stray XAS plotting cells were removed
+  from `FeNO_XES_Analysis_Sample.ipynb`; `XES_power_titration.ipynb` reads the
+  retained per-ROI spectra; the three step-by-step XAS debug notebooks pass the
+  setpoint array to `energy_binning`; `XSpect_XES_scanvar.ipynb` keeps unpopulated
+  scan steps NaN; `raw_analysis.ipynb` lists the smalldata directory and
+  de-duplicates setpoints. `docs/Getting_started_XAS.md` plots `energy_bins`.
+- **Tests**: the virtual-read test requires every key back on fork-capable
+  platforms, and seven tests cover the items above.
+- **Not changed**: `XSpect_FeFoil.ipynb` reads `epics/dccm_E` instead of
+  `epics/ccm_E`. That change came from the xcs101632226 branch (commit 6ff4d43), where
+  the experiment used the DCCM, and is kept as the branch author intended.
+
 ## Behavior changes to be aware of
 
 - Batched analyses now include the last shot of every batch; sums change by one
@@ -179,6 +219,7 @@ not produce; it reads `ipm_<arm>_scanvar_binned` now.
 - `XASVisualization.vmin`/`vmax` default to None (auto-scaled plots); set both to pin
   the color scale.
 - Caches of non-default per-batch methods are named `<experiment>_RunNNNN_<method>.pkl`.
+- The cache config now includes the user's shot filters and `scattering` (version 3); version-2 caches are reprocessed.
 
 ## Open items
 

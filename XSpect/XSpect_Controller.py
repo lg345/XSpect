@@ -392,6 +392,15 @@ class BatchAnalysis:
         # the energy axis a worker derived from the first run's setpoints stays on that run
         if getattr(self, 'energy_bins', None) is None and analyzed_runs and getattr(analyzed_runs[0], 'energy_bins', None) is not None:
             self.energy_bins = analyzed_runs[0].energy_bins
+        # every run must have been binned onto one energy grid (see _prepare_energy_axis)
+        axes = [getattr(r, 'energy_bins', None) for r in analyzed_runs]
+        if any(a is not None for a in axes):
+            first = axes[0]
+            for r, a in zip(analyzed_runs[1:], axes[1:]):
+                if a is None or first is None or np.shape(a) != np.shape(first) or not np.array_equal(a, first):
+                    raise ValueError('Run %s was binned onto a different energy axis than run %s; set '
+                                     'energy_bins on the controller so that every run shares one grid.'
+                                     % (r.run_number, analyzed_runs[0].run_number))
         self.update_status("Parallel analysis loop completed.")
         
 
@@ -409,6 +418,38 @@ class BatchAnalysis:
             ...)`, which builds a `spectroscopy_run`, reduces it and returns it.
         """
         raise AttributeError('The primary_analysis must be implemented by the child classes.')
+
+    def _add_generated_filter(self, shot_type, filter_key, threshold):
+        """
+        Append a shot filter the analysis derives itself, such as the delay-range
+        filters that keep shots inside the time axis. It is marked 'Generated' so
+        that cache_config records only the filters the user added with add_filter.
+        """
+        self.filters.append({'FilterType': shot_type, 'FilterKey': filter_key,
+                             'FilterThreshold': threshold, 'Generated': True})
+
+    def _static_dispatch(self):
+        """True when the recorded per-batch method is a static one, which needs no time axis."""
+        return (self.cache_method or '').startswith('primary_analysis_static')
+
+    def _prepare_energy_axis(self, experiment):
+        """
+        Set `energy_bins` from the first run's unique mono setpoints when the user
+        gave none, which is what primary_analysis does for the first run of the
+        serial loop. Done before a Pool starts so that every worker bins onto the
+        same grid; otherwise each worker derives its own axis and runs with
+        different setpoints cannot be combined.
+        """
+        if getattr(self, 'energy_bins', None) is not None or not self.runs:
+            return
+        if 'energy_E_setpoint' not in self.friendly_names:
+            return
+        f = spectroscopy_run(experiment, self.runs[0])
+        f.load_run_keys([self.keys[self.friendly_names.index('energy_E_setpoint')]], ['energy_E_setpoint'])
+        if hasattr(f, 'energy_E_setpoint'):
+            self.energy_bins = np.unique(getattr(f, 'energy_E_setpoint'))
+            self.update_status('Energy axis: %d setpoints of run %s, shared by every run'
+                               % (len(self.energy_bins), self.runs[0]))
 
     def _resolve_time_bins(self):
         """
@@ -609,8 +650,9 @@ class BatchAnalysis:
 
         written = []
         self.cache_refused_runs = []
-        for run in sorted(found):
-            n_found = len(found[run])
+        # every submitted run, including those with no surviving batch at all
+        for run in sorted(set(expected) | set(found)):
+            n_found = len(found.get(run, []))
             n_expected = expected.get(run, n_found)
             if n_found < n_expected:
                 self.update_status(
@@ -620,7 +662,7 @@ class BatchAnalysis:
                 self.cache_refused_runs.append((run, n_found, n_expected))
                 continue
             written.append(analysis.save_run_cache(
-                self, run, found[run], cache_dir=self.cache_dir,
+                self, run, found.get(run, []), cache_dir=self.cache_dir,
                 experiment=experiment, complete=True, n_expected=n_expected,
                 omit_suffixes=None if self.cache_omit_derivable else ()))
         return written
@@ -957,7 +999,15 @@ class XESBatchAnalysis(BatchAnalysis):
         super().__init__()
 
     def _prepare_runs(self, experiment, verbose=False):
-        """Build the time axis on this object before the shot batches are dispatched."""
+        """
+        Build the time axis on this object before the shot batches are dispatched.
+
+        Skipped when the batch driver was pointed at a static per-batch method
+        (primary_analysis_static, primary_analysis_static_laser), which bins
+        nothing in time.
+        """
+        if self._static_dispatch():
+            return
         self._resolve_time_bins()
 
  
@@ -1432,8 +1482,8 @@ class XESBatchAnalysisRotation(XESBatchAnalysis):
         ## Make time bins and add filter to remove data outside of time bin limits
         analysis.time_binning(f, self.time_bins)
         self.keys_to_save.extend(['time_bins'])
-        self.add_filter('xray', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
-        self.add_filter('simultaneous', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
+        self._add_generated_filter('xray', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
+        self._add_generated_filter('simultaneous', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
 
         ## generate additional filters from those identified at jupyter notebook level
         for fil in self.filters:
@@ -1797,8 +1847,8 @@ class RIXSBatchAnalysis_2D(_RIXSMixin, BatchAnalysis):
 
         analysis.time_binning(f, self.time_bins)
         self.keys_to_save.extend(['time_bins'])
-        self.add_filter('xray', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
-        self.add_filter('simultaneous', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
+        self._add_generated_filter('xray', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
+        self._add_generated_filter('simultaneous', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
 
         # Incident-energy axis shared by every batch of the run (see _RIXSMixin).
         # energy_binning lives on XASAnalysis; the rest of the RIXS pass uses XESAnalysis.
@@ -2016,8 +2066,8 @@ class RIXSBatchAnalysis_1D(_RIXSMixin, BatchAnalysis):
         if self.time_bins is not None or self.numpoints is not None or self.time_step is not None:
             analysis.time_binning(f, self._resolve_time_bins())
             self.keys_to_save.extend(['time_bins'])
-            self.add_filter('xray', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
-            self.add_filter('simultaneous', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
+            self._add_generated_filter('xray', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
+            self._add_generated_filter('simultaneous', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
 
         # Incident-energy axis shared by every batch of the run (see _RIXSMixin).
         # energy_binning lives on XASAnalysis; the rest of the RIXS pass uses XESAnalysis.
@@ -2155,8 +2205,16 @@ class XASBatchAnalysis(BatchAnalysis):
         self.filters=[]
 
     def _prepare_runs(self, experiment, verbose=False):
-        """Build the time axis on this object before runs are dispatched to a Pool."""
-        self._resolve_time_bins()
+        """
+        Build the time axis and the shared energy axis before runs go to a Pool.
+
+        The energy axis comes from the first run's setpoints when energy_bins is
+        not set, as in the serial loop, so every worker bins onto one grid. Static
+        dispatch (primary_analysis_static) skips the time axis.
+        """
+        if not self._static_dispatch():
+            self._resolve_time_bins()
+        self._prepare_energy_axis(experiment)
 
     def primary_analysis_loop(self, experiment, verbose=False):
         """
@@ -2226,6 +2284,15 @@ class XASBatchAnalysis(BatchAnalysis):
         # the energy axis a worker derived from the first run's setpoints stays on that run
         if getattr(self, 'energy_bins', None) is None and analyzed_runs and getattr(analyzed_runs[0], 'energy_bins', None) is not None:
             self.energy_bins = analyzed_runs[0].energy_bins
+        # every run must have been binned onto one energy grid (see _prepare_energy_axis)
+        axes = [getattr(r, 'energy_bins', None) for r in analyzed_runs]
+        if any(a is not None for a in axes):
+            first = axes[0]
+            for r, a in zip(analyzed_runs[1:], axes[1:]):
+                if a is None or first is None or np.shape(a) != np.shape(first) or not np.array_equal(a, first):
+                    raise ValueError('Run %s was binned onto a different energy axis than run %s; set '
+                                     'energy_bins on the controller so that every run shares one grid.'
+                                     % (r.run_number, analyzed_runs[0].run_number))
         self.update_status("Parallel analysis loop completed.")
     def primary_analysis(self,experiment,run,verbose=False):
         """
@@ -2291,8 +2358,8 @@ class XASBatchAnalysis(BatchAnalysis):
                 setattr(self, 'energy_bins', elist)
 
         analysis.time_binning(f,self.time_bins)
-        self.add_filter('xray', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
-        self.add_filter('simultaneous', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
+        self._add_generated_filter('xray', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
+        self._add_generated_filter('simultaneous', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
 
         analysis.energy_binning(f,self.energy_bins,'energy')
         
@@ -2423,6 +2490,11 @@ class XASBatchAnalysis_1D_energy(BatchAnalysis):
         self.maxenergy=7.135
         self.numpoints_energy=100
         self.filters=[]
+
+    def _prepare_runs(self, experiment, verbose=False):
+        """Derive the shared energy axis from the first run before runs go to a Pool."""
+        self._prepare_energy_axis(experiment)
+
     def primary_analysis(self,experiment,run,verbose=False):
         """
         Energy-binned signal and I0 sums for one whole run.
@@ -2586,8 +2658,8 @@ class XASBatchAnalysis_1D_time(BatchAnalysis):
 
         ## generate bin indices for time
         analysis.time_binning(f,self.time_bins)
-        self.add_filter('xray', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
-        self.add_filter('simultaneous', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
+        self._add_generated_filter('xray', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
+        self._add_generated_filter('simultaneous', 'delays', (min(f.time_bins_centered), max(f.time_bins_centered)))
 
         ## add filters from those defined in jupyter notebook
         for fil in self.filters:
@@ -2744,11 +2816,6 @@ class ScanAnalysis_1D_XES(BatchAnalysis):
     `scattering` and `filters` to the cache configuration because both change
     the binned numbers.
     """
-    # Both decide the scanvar numbers and neither is in _CACHE_CONFIG_KEYS:
-    # `scattering` swaps the normalization channel to the azimuthal average and
-    # `filters` decides which shots are binned at all. See cache_config.
-    cache_config_extra_keys = ('scattering', 'filters')
-
     def __init__(self, *args, **kwargs):
         """
         Set the scan-XES defaults on top of the `BatchAnalysis` ones.

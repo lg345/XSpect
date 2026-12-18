@@ -219,7 +219,7 @@ norm = np.average(xas.analyzed_runs[0].ipm_xray_not_laser_time_energy_binned, ax
 Then the laser off spectrum can be plotted versus the monochromator energies.
 
 ``` py
-plt.plot(xas.analyzed_runs[0].energies, y/norm, label="Laser-off")
+plt.plot(xas.analyzed_runs[0].energy_bins, y/norm, label="Laser-off")
 plt.xlabel("Energy (eV)")
 plt.ylabel("Normalized XAS")
 plt.legend()

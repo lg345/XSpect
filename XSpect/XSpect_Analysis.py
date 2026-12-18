@@ -27,7 +27,9 @@ import warnings
 # load and silently mix old numbers with new ones.
 # Version 2: shot batches now cover their full inclusive range (the last shot of
 # every batch used to be dropped), so version 1 caches hold slightly different sums.
-_CACHE_VERSION = 2
+# Version 3: the cache config records the user's shot filters and `scattering`,
+# which older caches lack, so they are reprocessed rather than reused blindly.
+_CACHE_VERSION = 3
 
 
 class _CachedBatch:
@@ -456,10 +458,10 @@ class SpectroscopyAnalysis:
     # ------------------------------------------------------------------
 
     # Config that changes the numbers a run produces, and so must match before a
-    # cache can be reused. Anything mutated during analysis (filters,
-    # keys_to_save, start_index/end_index) or purely operational (verbose, runs,
-    # cores, increment) is left out on purpose: the first would never compare
-    # equal on reload, and the second must not force a reprocess.
+    # cache can be reused. keys_to_save, which is extended during analysis, and
+    # purely operational settings (verbose, runs, cores) are left out on purpose.
+    # The user's shot filters are recorded separately as 'user_filters' in
+    # cache_config, without the delay-range filters the analyses append themselves.
     # `increment` belongs here even though it looks like a performance knob: it sets
     # the batch boundaries, which set the per-batch bincounts, which weight the
     # pooled variance in pool_batch_statistics. The summed spectra are unchanged by
@@ -470,7 +472,7 @@ class SpectroscopyAnalysis:
                           'patch_mode', 'arbitrary_filter', 'hitfind', 'xes_line',
                           'crystal_dict', 'pixels_to_patch', 'increment',
                           'crystal_d_space', 'crystal_radius',
-                          'crystal_detector_distance',
+                          'crystal_detector_distance', 'scattering',
                           # the time axis may be given through these instead of time_bins, and
                           # a truncated run must not be reused for a full-run request
                           'mintime', 'maxtime', 'numpoints', 'time_step', 'start_index', 'end_index']
@@ -519,6 +521,12 @@ class SpectroscopyAnalysis:
         for key in self._CACHE_CONFIG_KEYS + extra_keys:
             if hasattr(analysis_object, key):
                 config[key] = getattr(analysis_object, key)
+        # The user's shot filters decide which shots are binned. The temporal analyses
+        # append their own delay-range filters (marked 'Generated') on every call, so
+        # only the filters added with add_filter are recorded.
+        config['user_filters'] = [{k: v for k, v in f.items() if k != 'Generated'}
+                                  for f in getattr(analysis_object, 'filters', [])
+                                  if not f.get('Generated')]
         # Which code produced the numbers is part of the configuration: switching
         # between XESBatchAnalysis and XESBatchAnalysisRotation, or redirecting
         # primary_analysis through method=, changes the result for an otherwise
@@ -811,9 +819,12 @@ class SpectroscopyAnalysis:
         interrupted write cannot leave a truncated file that loads as a silently
         short run.
         """
-        temporary_path = path + '.tmp'
+        # A private temporary file per writer, so two analyses caching the same run
+        # at the same time cannot truncate or rename each other's half-written payload.
+        fd, temporary_path = tempfile.mkstemp(prefix=os.path.basename(path) + '.', suffix='.tmp',
+                                              dir=os.path.dirname(os.path.abspath(path)))
         try:
-            with open(temporary_path, 'wb') as handle:
+            with os.fdopen(fd, 'wb') as handle:
                 # Protocol 4, not HIGHEST_PROTOCOL: protocol 5 needs Python >= 3.8
                 # and these files get read under whatever psana environment happens
                 # to be loaded.
@@ -1388,8 +1399,10 @@ class SpectroscopyAnalysis:
         for ii in np.arange(reduced_array.shape[0]):
             for jj in np.arange(reduced_array.shape[1]):
                 mask = (axis1_indices == ii) & (axis2_indices == jj)
-                reduced_std[ii,jj] = np.nanstd(detector[mask], axis = 0)
-                counts[ii,jj] = np.nansum(mask)
+                n = int(np.sum(mask))
+                # a single shot carries no measurable spread, as in reduce_detector_1D
+                reduced_std[ii,jj] = np.nanstd(detector[mask], axis = 0) if n > 1 else np.nan
+                counts[ii,jj] = n
 
         np.add.at(reduced_array, (unique_indices[:, 0], unique_indices[:, 1]), detector)
         
@@ -2685,9 +2698,16 @@ class XESAnalysis(SpectroscopyAnalysis):
             off_counts = result.get(roi + '_summed_laser_off_bincount')
             result['n_batches'] = len(subset)
             result['runs'] = sorted({r.run_number for r in subset})
-            result['shots'] = float(np.nansum(on_counts) + np.nansum(off_counts))
-            result['shots_laser_on'] = float(np.nansum(on_counts))
-            result['shots_laser_off'] = float(np.nansum(off_counts))
+            shots_on = float(np.nansum(on_counts))
+            if average_laser_off:
+                # combine_runs tiles the pooled laser-off count into every time bin;
+                # those shots exist once
+                shots_off = float(np.asarray(off_counts).flat[0]) if np.size(off_counts) else 0.0
+            else:
+                shots_off = float(np.nansum(off_counts))
+            result['shots'] = shots_on + shots_off
+            result['shots_laser_on'] = shots_on
+            result['shots_laser_off'] = shots_off
             steps.append(result)
         return steps
 
@@ -3196,8 +3216,10 @@ class XASAnalysis(SpectroscopyAnalysis):
         for ii in np.arange(reduced_array.shape[0]):
             for jj in np.arange(reduced_array.shape[1]):
                 mask = (timing_indices == ii) & (energy_indices == jj)
-                reduced_std[ii,jj] = np.nanstd(detector[mask], axis = 0)
-                counts[ii,jj] = np.nansum(mask)
+                n = int(np.sum(mask))
+                # a single shot carries no measurable spread, as in reduce_detector_1D
+                reduced_std[ii,jj] = np.nanstd(detector[mask], axis = 0) if n > 1 else np.nan
+                counts[ii,jj] = n
 
         np.add.at(reduced_array, (unique_indices[:, 0], unique_indices[:, 1]), detector)
 
